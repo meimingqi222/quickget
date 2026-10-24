@@ -1,3 +1,3 @@
 [submodule "vendor/private-src"]
-	path = vendor/private-src
+	path = private
 	url = https://github.com/meimingqi222/quickget-private-repo.git

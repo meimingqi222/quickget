@@ -32,7 +32,7 @@ gpui-app-update-installer = { git = "https://github.com/meimingqi222/gpui-app-ki
 
 [features]
 # 启用百度网盘 sharedownload 逆向解析（DES-ECB 解密加密 list）。
-# 逆向代码存放在私有 submodule vendor/private-src/ 中。
+# 逆向代码存放在私有 submodule private/ 中。
 # 需先 `git clone --recursive` 拉取 submodule，再 `cargo build --features baidu-reverse`。
 # 未启用或 submodule 未拉取时回退到转存+PCS download 方案。
 default = []

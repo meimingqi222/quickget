@@ -41,7 +41,7 @@ QuickGet 是一个通用文件下载管理器，核心设计哲学是"粘贴任�
 ### 2.3 网盘支持
 
 - **百度网盘**：分享链接 → 直链解析。链路为"登录态转存到网盘 `/QuickGet/.tmp` → PCS `method=download` 换 302 真实直链 → 安卓客户端 UA 下载（4MB 单片限速防 31326 风控）"。
-- 可选 `baidu-reverse` Cargo feature 启用**逆向增强**：本地 DES-ECB 解密百度分享 `sharedownload` 的加密 list，不走转存直接拿 dlink（逆向代码在私有子模块 `vendor/private-src/`，公开仓库不交付）。
+- 可选 `baidu-reverse` Cargo feature 启用**逆向增强**：本地 DES-ECB 解密百度分享 `sharedownload` 的加密 list，不走转存直接拿 dlink（逆向代码在私有子模块 `private/`，公开仓库不交付）。
 
 ### 2.4 扩展能力
 

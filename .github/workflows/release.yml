@@ -14,61 +14,73 @@ concurrency:
 permissions:
   contents: write
 
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
+# 发布包由 Go 产品构建。资产名与包内结构与 Rust 时期完全相同：
+# 已安装的 Rust 与 Go 版本的更新器都按这些名字、zip 里的 quickget.exe /
+# QuickGet.app 认领更新，改名会让存量用户收不到更新。
+#
+# 签名按 secrets 是否存在自动启用，缺省时与 Rust 时期行为一致
+# （Windows 不签名，macOS ad-hoc）：
+#   WINDOWS_SIGN_PFX_BASE64, WINDOWS_SIGN_PASSWORD
+#   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_SIGN_IDENTITY
+#   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD   （公证；需要上面的 Developer ID）
 
 jobs:
-  build-windows:
-    name: Build & Release (Windows x86_64)
-    runs-on: windows-latest
-
+  verify:
+    name: Verify version and resources
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/gpui-kit
+      - uses: actions/setup-go@v6
         with:
-          token: ${{ secrets.GPUI_APP_KIT_TOKEN }}
+          go-version-file: go.mod
+          cache: true
+      - name: Tag matches the product version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version=$(sed -nE 's/^(var|const) Version = "([0-9.]+)".*/\2/p' internal/core/settings.go)
+          if [ "$tag" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match internal/core Version $version"
+            exit 1
+          fi
+      - name: Windows resources are current
+        run: go run ./tools/winres -check
 
-      - uses: dtolnay/rust-toolchain@stable
+  build-windows:
+    name: Build & Release (Windows x86_64)
+    needs: verify
+    runs-on: windows-latest
+    env:
+      WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+      WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
         with:
-          targets: x86_64-pc-windows-msvc
+          go-version-file: go.mod
+          cache: true
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./...
 
-      # gpui 0.2.2 在 release 模式下用 fxc.exe 编译 HLSL 着色器。
-      # 主动搜索本机最新的 fxc.exe 并通过 GPUI_FXC_PATH 传给 gpui。
-      - name: Locate fxc.exe for gpui shader compilation
+      - name: Import signing certificate
+        if: env.WINDOWS_SIGN_PFX_BASE64 != '' && env.WINDOWS_SIGN_PASSWORD != ''
         shell: pwsh
         run: |
-          $fxc = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
-            -Filter "fxc.exe" -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.Directory.Name -eq "x64" } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1
-          if (-not $fxc) {
-            throw "未找到 fxc.exe，请确认 windows-latest 镜像已安装 Windows SDK"
-          }
-          Write-Host "找到 fxc.exe: $($fxc.FullName)"
-          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Build release binaries
-        run: cargo build --release
+          $pfx = Join-Path $env:RUNNER_TEMP "quickget-sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+          "WINDOWS_SIGN_PFX=$pfx" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Package Windows distribution
         shell: pwsh
-        run: |
-          $distDir = "dist/quickget-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+        run: ./scripts/package-windows.ps1 -OutputDir dist
 
-          Copy-Item "target/release/quickget.exe" "$distDir/"
-
-          if (Test-Path "README.md") { Copy-Item "README.md" "$distDir/" }
-          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "$distDir/" }
-
-          Compress-Archive -Path "$distDir/*" -DestinationPath "dist/quickget-windows-x86_64.zip" -Force
-
-          $hash = (Get-FileHash -Path "dist/quickget-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  quickget-windows-x86_64.zip" | Out-File -Encoding utf8 "dist/quickget-windows-x86_64.zip.sha256"
+      - name: Remove signing certificate
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "quickget-sign.pfx")
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -81,51 +93,65 @@ jobs:
 
   build-macos:
     name: Build & Release (macOS Universal, aarch64, x86_64)
+    needs: verify
     runs-on: macos-latest
-
+    env:
+      MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      MACOS_SIGN_IDENTITY_SECRET: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/gpui-kit
+      - uses: actions/setup-go@v6
         with:
-          token: ${{ secrets.GPUI_APP_KIT_TOKEN }}
+          go-version-file: go.mod
+          cache: true
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build release binaries
+      - name: Vet and test
         run: |
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
-          mkdir -p target/universal/release
-          lipo -create \
-            -output target/universal/release/quickget \
-            target/aarch64-apple-darwin/release/quickget \
-            target/x86_64-apple-darwin/release/quickget
+          go vet ./...
+          go test ./...
+
+      - name: Import Developer ID certificate
+        if: env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_CERT_PASSWORD != '' && env.MACOS_SIGN_IDENTITY_SECRET != ''
+        run: |
+          keychain="$RUNNER_TEMP/quickget-sign.keychain-db"
+          password="$(uuidgen)"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+          echo "MACOS_SIGN_IDENTITY=$MACOS_SIGN_IDENTITY_SECRET" >> "$GITHUB_ENV"
 
       - name: Package macOS distributions
         run: |
-          chmod +x scripts/package-macos.sh
+          chmod +x scripts/package-macos.sh scripts/sign-and-notarize.sh
           mkdir -p dist
+          notarize=false
+          if [ -n "${MACOS_SIGN_IDENTITY:-}" ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            notarize=true
+          fi
+          for variant in universal:universal aarch64:arm64 x86_64:amd64; do
+            name="${variant%%:*}"
+            arch="${variant#*:}"
+            ./scripts/package-macos.sh "dist/$name" "$arch"
+            if [ "$notarize" = true ]; then
+              ./scripts/sign-and-notarize.sh "dist/$name/QuickGet.app" "$MACOS_SIGN_IDENTITY" "$APPLE_ID" "$APPLE_TEAM_ID" "$APPLE_APP_PASSWORD"
+            fi
+            (cd "dist/$name" && zip -r -y "../quickget-macos-$name.zip" QuickGet.app)
+            shasum -a 256 "dist/quickget-macos-$name.zip" | awk -v n="quickget-macos-$name.zip" '{print $1"  "n}' > "dist/quickget-macos-$name.zip.sha256"
+            rm -rf "dist/$name"
+          done
 
-          # 1. Apple Silicon (aarch64) 版本
-          ./scripts/package-macos.sh dist/aarch64 target/aarch64-apple-darwin/release/quickget
-          (cd dist/aarch64 && zip -r -y ../quickget-macos-aarch64.zip QuickGet.app)
-          shasum -a 256 dist/quickget-macos-aarch64.zip | awk '{print $1"  quickget-macos-aarch64.zip"}' > dist/quickget-macos-aarch64.zip.sha256
-
-          # 2. Intel (x86_64) 版本
-          ./scripts/package-macos.sh dist/x86_64 target/x86_64-apple-darwin/release/quickget
-          (cd dist/x86_64 && zip -r -y ../quickget-macos-x86_64.zip QuickGet.app)
-          shasum -a 256 dist/quickget-macos-x86_64.zip | awk '{print $1"  quickget-macos-x86_64.zip"}' > dist/quickget-macos-x86_64.zip.sha256
-
-          # 3. Universal 通用二进制版本
-          ./scripts/package-macos.sh dist/universal target/universal/release/quickget
-          (cd dist/universal && zip -r -y ../quickget-macos-universal.zip QuickGet.app)
-          shasum -a 256 dist/quickget-macos-universal.zip | awk '{print $1"  quickget-macos-universal.zip"}' > dist/quickget-macos-universal.zip.sha256
-
-          rm -rf dist/aarch64 dist/x86_64 dist/universal
+      - name: Remove signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/quickget-sign.keychain-db" 2>/dev/null || true
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
