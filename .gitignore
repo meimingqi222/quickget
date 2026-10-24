@@ -75,3 +75,10 @@ $RECYCLE.BIN/
 .apodex
 temp
 .zcode/
+# Go 构建与测试产物
+*.exe
+*.test
+*.out
+*.prof
+/quickget
+/quickgetd
