@@ -1,4 +1,4 @@
-# Windows 打包脚本：编译 Go 产品并生成与 Rust 版同名、同结构的发布包
+# Windows 打包脚本：编译 Go 产品并生成发布包
 #
 # 用法：
 #   ./scripts/package-windows.ps1 [-OutputDir dist]
@@ -41,7 +41,7 @@ Write-Host "==> 1/4 生成 Windows 资源（图标、版本信息、清单）" -
 Invoke-Checked "winres" { go run ./tools/winres }
 
 Write-Host "==> 2/4 编译 GUI 子系统可执行文件" -ForegroundColor Cyan
-$env:CGO_ENABLED = "0"
+$env:CGO_ENABLED = "1"
 $env:GOOS = "windows"
 $env:GOARCH = "amd64"
 $tags = ""

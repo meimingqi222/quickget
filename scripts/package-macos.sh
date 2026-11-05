@@ -30,7 +30,7 @@ if [ -f "$ROOT_DIR/private/baidureverse/reverse.go" ]; then
 fi
 
 build_arch() {
-    (cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS=darwin GOARCH="$1" \
+    (cd "$ROOT_DIR" && CGO_ENABLED=1 GOOS=darwin GOARCH="$1" \
         go build -trimpath $BUILD_TAGS -ldflags "-s -w" -o "$2" ./cmd/quickget)
 }
 
