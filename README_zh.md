@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文说明](README_zh.md)
 
-原生多连接下载器。Rust + GPUI，无 WebView，无 Electron。
+原生多连接下载器。Go + GPUI（MyGo 绑定），无 WebView，无 Electron。
 
 支持 HTTP / HTTPS / FTP / HLS / BT。多连接分段下载，断点续传。
 
@@ -34,23 +34,21 @@ Downie 侧重网页视频抓取。迅雷侧重把带宽打满。QuickGet 面向�
 
 ## 编译
 
-共享的 `gpui-app-kit` 是私有 Git 依赖。请使用有读取权限的账号（例如先执行
-`gh auth setup-git`），构建前设置 `CARGO_NET_GIT_FETCH_WITH_CLI=true`。
-两个 kit crate 与根 manifest 的 GPUI patch 必须固定到同一完整提交。
-GitHub Actions 需要配置 `GPUI_APP_KIT_TOKEN`，使用仅能读取 kit 仓库的专用 token；
-默认 `GITHUB_TOKEN` 无法读取另一个私有仓库。
+需要 Go 1.27+ 和 C/C++ 工具链（项目启用 CGO：BT 的 uTP 与 SQLite 依赖它）。
+Windows 请使用 mingw-w64 系工具链（如 [w64devkit](https://github.com/skeeto/w64devkit)），
+TDM-GCC 链接 winpthreads 会报符号重复。
 
 ```bash
-cargo test
-cargo run
-cargo build --release
+go test ./...
+go run ./cmd/quickget
+go build -o quickget ./cmd/quickget
 ```
 
-macOS 打包：
+发布打包：
 
 ```bash
-cargo install cargo-bundle
-cargo bundle --release
+./scripts/package-macos.sh      # macOS universal 包
+./scripts/package-windows.ps1   # Windows zip
 ```
 
 ## 命令行
@@ -67,4 +65,4 @@ quickget --install-host
 
 ## 技术栈
 
-与 [QuickCleaner](https://github.com/meimingqi222/quick-cleaner) 相同：Rust、GPUI 0.2、浅色 Material 风格界面。HTTP 用 `reqwest`（rustls，HTTP/1.1 多连接），BT 用 `librqbit`。
+Go + GPUI（MyGo 绑定）、浅色 Material 风格界面。HTTP 用标准库，BT 用 `anacrolix/torrent`（uTP 走 libutp）。

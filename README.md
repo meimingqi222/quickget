@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文说明](README_zh.md)
 
-Native, multi-connection download manager. Rust + GPUI, no WebView, no Electron.
+Native, multi-connection download manager. Go + GPUI (MyGo bindings), no WebView, no Electron.
 
 HTTP / HTTPS / FTP / HLS / BitTorrent. Segmented downloads across multiple connections, with resume.
 
@@ -34,23 +34,22 @@ The extension ID is pinned to `agkijomhcpkgagodkkjknfnocfnalmcc`. Hijacking Chro
 
 ## Build
 
-The shared `gpui-app-kit` is a private Git dependency. Use an account with read access
-(for example, `gh auth setup-git`) and set `CARGO_NET_GIT_FETCH_WITH_CLI=true` before
-building. Keep both kit crates and the root GPUI patch pinned to the same full commit.
-GitHub Actions requires `GPUI_APP_KIT_TOKEN`, a dedicated read-only token with access
-to the kit repository; the default `GITHUB_TOKEN` cannot read another private repository.
+Requires Go 1.27+ and a C/C++ toolchain (CGO is enabled: BitTorrent uTP and
+SQLite need it). On Windows use a mingw-w64 toolchain such as
+[w64devkit](https://github.com/skeeto/w64devkit) — TDM-GCC fails to link
+winpthreads.
 
 ```bash
-cargo test
-cargo run
-cargo build --release
+go test ./...
+go run ./cmd/quickget
+go build -o quickget ./cmd/quickget
 ```
 
-macOS bundle:
+Release packages:
 
 ```bash
-cargo install cargo-bundle
-cargo bundle --release
+./scripts/package-macos.sh      # macOS universal bundle
+./scripts/package-windows.ps1   # Windows zip
 ```
 
 ## CLI
@@ -67,4 +66,4 @@ quickget --install-host
 
 ## Stack
 
-Same family as [QuickCleaner](https://github.com/meimingqi222/quick-cleaner): Rust, GPUI 0.2, Material-style light UI, `reqwest` (rustls, HTTP/1.1) for HTTP, `librqbit` for BitTorrent.
+Go + GPUI (MyGo bindings), Material-style light UI. HTTP uses the standard library, BitTorrent uses `anacrolix/torrent` (uTP via libutp).

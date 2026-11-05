@@ -1,4 +1,4 @@
-name: Go migration
+name: CI
 
 on:
   push:
