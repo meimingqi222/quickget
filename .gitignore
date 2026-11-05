@@ -4,13 +4,6 @@
 /build
 /out
 
-# Rust 调试产物
-*.pdb
-*.ilk
-*.rs.bk
-*.dSYM
-*.sym
-
 # 测试与覆盖率分析产物
 *.profraw
 *.profdata

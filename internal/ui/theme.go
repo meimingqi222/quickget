@@ -2,7 +2,7 @@ package ui
 
 import "github.com/egoist/mygo/ui"
 
-// ShellBackground 是主窗口背景色，来自 src/ui/theme.rs。
+// ShellBackground 是主窗口背景色。
 const ShellBackground = "#f9f9f9"
 
 var (
