@@ -366,34 +366,75 @@ func PathReservationKey(dir, filename string) string {
 // UniquePathReserved 在 UniquePath 基础上额外避开 reserved 里的目标路径，
 // 并在选中后立即占位。批量添加网盘文件时成品还没落盘，只靠文件系统会让同批重名。
 func UniquePathReserved(dir, filename string, reserved map[string]bool) (string, string) {
+	reserve := func(name string) {
+		if reserved == nil {
+			return
+		}
+		// 成品和对应的 .part 临时文件都不能撞同批另一个成品路径。
+		reserved[PathReservationKey(dir, name)] = true
+		reserved[PathReservationKey(dir, name+".part")] = true
+	}
 	available := func(name, dest string) bool {
-		if exists(dest) || exists(dest+".part") {
+		if exists(dest) || exists(dest+".part") || !parentDirsAvailable(dest) {
 			return false
 		}
-		return reserved == nil || !reserved[PathReservationKey(dir, name)]
+		if reserved == nil {
+			return true
+		}
+		return !reserved[PathReservationKey(dir, name)] && !reserved[PathReservationKey(dir, name+".part")]
 	}
 	dest := filepath.Join(dir, filename)
 	if available(filename, dest) {
-		if reserved != nil {
-			reserved[PathReservationKey(dir, filename)] = true
-		}
+		reserve(filename)
 		return filename, dest
 	}
 	stem, ext := splitName(filename)
+	parentBlocked := !parentDirsAvailable(dest)
 	for i := 1; i < 10_000; i++ {
-		candidate := fmt.Sprintf("%s (%d)", stem, i)
-		if ext != "" {
-			candidate += "." + ext
+		var candidate string
+		if parentBlocked {
+			candidate = suffixFirstPathComponent(filename, i)
+		} else {
+			candidate = fmt.Sprintf("%s (%d)", stem, i)
+			if ext != "" {
+				candidate += "." + ext
+			}
 		}
 		p := filepath.Join(dir, candidate)
 		if available(candidate, p) {
-			if reserved != nil {
-				reserved[PathReservationKey(dir, candidate)] = true
-			}
+			reserve(candidate)
 			return candidate, p
 		}
 	}
 	return filename, dest
+}
+
+// parentDirsAvailable 找到第一个已存在的父路径；它是文件时，MkdirAll 会失败。
+func parentDirsAvailable(dest string) bool {
+	dir := filepath.Dir(dest)
+	for {
+		info, err := os.Stat(dir)
+		if err == nil {
+			return info.IsDir()
+		}
+		if !os.IsNotExist(err) {
+			return false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return true
+		}
+		dir = parent
+	}
+}
+
+// suffixFirstPathComponent 处理“分享文件夹名被本地文件占用”的冲突：
+// dir/file.zip 要改成 dir (1)/file.zip，而不是仍在 dir/ 下给叶子改名。
+func suffixFirstPathComponent(path string, index int) string {
+	if slash := strings.IndexByte(path, '/'); slash >= 0 {
+		return fmt.Sprintf("%s (%d)%s", path[:slash], index, path[slash:])
+	}
+	return fmt.Sprintf("%s (%d)", path, index)
 }
 
 func splitName(filename string) (string, string) {

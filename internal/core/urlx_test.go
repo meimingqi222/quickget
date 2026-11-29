@@ -83,6 +83,31 @@ func TestDispositionRFC5987(t *testing.T) {
 	}
 }
 
+func TestUniquePathReservedAvoidsPartCollisions(t *testing.T) {
+	dir := t.TempDir()
+	reserved := map[string]bool{}
+	first, _ := UniquePathReserved(dir, "report", reserved)
+	second, _ := UniquePathReserved(dir, "report.part", reserved)
+	if first != "report" || second == "report.part" {
+		t.Fatalf("first=%q second=%q", first, second)
+	}
+	if PathReservationKey(dir, second) == PathReservationKey(dir, first+".part") {
+		t.Fatalf("second output collides with first temp file: %q", second)
+	}
+}
+
+func TestUniquePathReservedRenamesBlockedShareFolder(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "资料"), []byte("local"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reserved := map[string]bool{}
+	name, _ := UniquePathReserved(dir, "资料/a.zip", reserved)
+	if name != "资料 (1)/a.zip" {
+		t.Fatalf("blocked share folder mapped to %q", name)
+	}
+}
+
 func TestUniquePathKeepsVersionDotInFolderName(t *testing.T) {
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "Ubuntu 24.04"), 0o755)
