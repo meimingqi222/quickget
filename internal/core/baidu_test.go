@@ -144,11 +144,11 @@ func TestExtractsJSTokenFromSharePageHTML(t *testing.T) {
 
 func TestParsesPlaintextDlinkList(t *testing.T) {
 	files, err := BaiduParseResponse(`{"errno":0,"request_id":1,"server_time":1700000000,"list":[` +
-		`{"fs_id":123456789012345,"isdir":0,"server_filename":"演示.zip","size":147690113,"dlink":"https://data.d.baiduce.com/file/a?fid=x&sig=y"}]}`)
+		`{"fs_id":123456789012345,"isdir":0,"server_filename":"演示.zip","size":147690113,"dlink":"https://d.pcs.baidu.com/file/a?fid=x&sig=y"}]}`)
 	if err != nil || len(files) != 1 {
 		t.Fatal(err)
 	}
-	if files[0].Filename != "演示.zip" || files[0].Size != 147_690_113 || files[0].Dlink != "https://data.d.baiduce.com/file/a?fid=x&sig=y" {
+	if files[0].Filename != "演示.zip" || files[0].Size != 147_690_113 || files[0].Dlink != "https://d.pcs.baidu.com/file/a?fid=x&sig=y" {
 		t.Fatalf("got %+v", files[0])
 	}
 	if files[0].FsID != "123456789012345" {
@@ -156,6 +156,19 @@ func TestParsesPlaintextDlinkList(t *testing.T) {
 	}
 	if !files[0].NeedsCookies {
 		t.Fatalf("sharedownload dlink must carry session cookies: %+v", files[0])
+	}
+}
+
+func TestSharedownloadCookiesStayOnBaiduHosts(t *testing.T) {
+	files, err := BaiduParseResponse(`{"errno":0,"list":[{"dlink":"https://evilbaidu.com/file/a"}]}`)
+	if err != nil || len(files) != 1 {
+		t.Fatal(err)
+	}
+	if files[0].NeedsCookies {
+		t.Fatalf("non-baidu host must not receive credentials: %+v", files[0])
+	}
+	if !baiduCredentialURL("https://d.pcs.baidu.com/file/a") || baiduCredentialURL("https://baidu.com.evil.example/file/a") {
+		t.Fatal("baidu credential host boundary mismatch")
 	}
 }
 

@@ -932,6 +932,17 @@ func BaiduParseResponse(text string) ([]ResolvedFile, error) {
 	return BaiduParseDlinkItems(list)
 }
 
+// baiduCredentialURL 只允许把百度会话 Cookie 发到 baidu.com 及其子域。
+// 服务端异常/被篡改时返回的外域 dlink 不应拿到 BDUSS。
+func baiduCredentialURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "baidu.com" || strings.HasSuffix(host, ".baidu.com")
+}
+
 // BaiduParseDlinkItems 从 dlink item 数组提取 ResolvedFile 列表。
 func BaiduParseDlinkItems(list []any) ([]ResolvedFile, error) {
 	var out []ResolvedFile
@@ -951,7 +962,7 @@ func BaiduParseDlinkItems(list []any) ([]ResolvedFile, error) {
 			name = BaiduFallbackName(dlink)
 		}
 		fsid, _ := JSONAsString(item["fs_id"])
-		out = append(out, ResolvedFile{Dlink: dlink, Filename: name, Size: jsonUint(item["size"]), FsID: fsid, NeedsCookies: true})
+		out = append(out, ResolvedFile{Dlink: dlink, Filename: name, Size: jsonUint(item["size"]), FsID: fsid, NeedsCookies: baiduCredentialURL(dlink)})
 	}
 	if len(out) == 0 {
 		return nil, errors.New("sharedownload 响应中没有可下载的文件")

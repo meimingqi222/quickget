@@ -291,7 +291,9 @@ function nativeSendViaHost(payload) {
 
 async function cookieHeader(url) {
   try {
-    const list = await chrome.cookies.getAll(new URL(url).hostname.endsWith("baidu.com") ? { domain: "baidu.com" } : { url });
+    const hostname = new URL(url).hostname.toLowerCase();
+    const isBaidu = hostname === "baidu.com" || hostname.endsWith(".baidu.com");
+    const list = await chrome.cookies.getAll(isBaidu ? { domain: "baidu.com" } : { url });
     if (!list || !list.length) return "";
     return list.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch (_) {
