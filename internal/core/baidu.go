@@ -38,6 +38,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
 )
 
 var baiduHost = "https://pan.baidu.com"
@@ -1110,10 +1112,8 @@ func (s baiduSession) ensureSaveDir(referer, cookies, bdstoken, path string) err
 	return BaiduErrnoError(errno)
 }
 
-// shortID 生成 8 字符短 id，用于转存临时子目录名。
-func shortID() string {
-	return fmt.Sprintf("%08x", uint64(time.Now().UnixNano())&0xFFFFFFFF)
-}
+// shortID 生成冲突概率可忽略的转存临时子目录名。
+func shortID() string { return uuid.NewString() }
 
 func (s baiduSession) transferShareBatch(referer, cookies, bdstoken, uk, shareID string, fids []string, sekey, tmpDir string) ([]transferred, error) {
 	body := fmt.Sprintf("fsidlist=%%5B%s%%5D&path=%s", strings.Join(fids, ","), BaiduEnc(tmpDir))
