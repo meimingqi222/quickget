@@ -99,6 +99,18 @@ func TestClipboardSkipsKnownCompletedOrActiveURLs(t *testing.T) {
 	}
 }
 
+func TestOutcomeFilenameKeepsNestedSharePath(t *testing.T) {
+	saveDir := t.TempDir()
+	nested := filepath.Join(saveDir, "分享目录", "子目录", "file.zip")
+	if got := outcomeFilename(saveDir, nested, "分享目录/子目录/file.zip"); got != "分享目录/子目录/file.zip" {
+		t.Fatalf("nested outcome filename = %q", got)
+	}
+	renamed := filepath.Join(saveDir, "分享目录", "子目录", "server-name.zip")
+	if got := outcomeFilename(saveDir, renamed, "分享目录/子目录/file.zip"); got != "分享目录/子目录/server-name.zip" {
+		t.Fatalf("renamed nested outcome filename = %q", got)
+	}
+}
+
 func TestTransferDirAndCleanupScoping(t *testing.T) {
 	dir, ok := TransferDir("/QuickGet/tmp/abc123/a.zip")
 	if !ok || dir != "/QuickGet/tmp/abc123" {

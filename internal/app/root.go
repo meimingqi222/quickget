@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -877,14 +878,8 @@ func (r *Root) applyOutcome(id string, outcome core.JobOutcome) {
 		if t.Protocol == core.ProtocolMagnet && outcome.Path != "" {
 			t.OutputDir = outcome.Path
 		}
-		if outcome.Path != "" {
-			base := strings.TrimRight(outcome.Path, `/\`)
-			if i := strings.LastIndexAny(base, `/\`); i >= 0 {
-				base = base[i+1:]
-			}
-			if base != "" && (!core.IsBtPlaceholder(base) || core.IsBtPlaceholder(t.Filename)) {
-				t.Filename = base
-			}
+		if name := outcomeFilename(t.SaveDir, outcome.Path, t.Filename); name != "" {
+			t.Filename = name
 		}
 		for i := range t.Files {
 			t.Files[i].Downloaded = t.Files[i].Size
@@ -1682,6 +1677,30 @@ func CollectDownloadableURLs(raw string) []string {
 		}
 	}
 	return out
+}
+
+// outcomeFilename 用完成后的实际落盘路径更新任务名。相对 SaveDir 的路径必须保留
+// 目录层级；只对 SaveDir 外的异常路径退回到 basename。
+func outcomeFilename(saveDir, outcomePath, current string) string {
+	if outcomePath == "" {
+		return ""
+	}
+	clean := filepath.Clean(outcomePath)
+	name := ""
+	if rel, err := filepath.Rel(saveDir, clean); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		name = filepath.ToSlash(rel)
+	} else {
+		base := strings.TrimRight(clean, `/\`)
+		if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+			base = base[i+1:]
+		}
+		name = base
+	}
+	base := filepath.Base(clean)
+	if name != "" && (!core.IsBtPlaceholder(base) || core.IsBtPlaceholder(current)) {
+		return name
+	}
+	return ""
 }
 
 func StatusAfterEnginePause(pauseStillWanted bool) core.TaskStatus {
