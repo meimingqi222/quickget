@@ -1155,6 +1155,16 @@ func (s baiduSession) dlinkViaTransfer(referer, cookies, bdstoken, uk, shareID s
 	if err := s.ensureSaveDir(referer, cookies, bdstoken, tmpDir); err != nil {
 		return nil, err
 	}
+	// 后续任何一步失败都不会创建下载任务；即使接口报错也可能有部分文件已转存，
+	// 所以除了成功返回下载链接外，都要清掉整个本次临时目录。
+	keepCopies := false
+	defer func() {
+		if !keepCopies {
+			if err := BaiduDeleteFiles(cookies, []string{tmpDir}); err != nil {
+				logf("百度转存失败后的临时目录清理失败：%v", err)
+			}
+		}
+	}()
 	metaByID := shareFileMap(wanted)
 	var fids []string
 	for _, f := range wanted {
@@ -1201,6 +1211,7 @@ func (s baiduSession) dlinkViaTransfer(referer, cookies, bdstoken, uk, shareID s
 		case len(files) > 0:
 			restoreShareFsIDs(files, ownToShareFsID)
 			applyShareFileMetadata(files, wanted)
+			keepCopies = true
 			return files, nil
 		default:
 			logf("百度 PCS download 返回空，回退 filemetas")
@@ -1244,6 +1255,7 @@ func (s baiduSession) dlinkViaTransfer(referer, cookies, bdstoken, uk, shareID s
 	}
 	restoreShareFsIDs(files, ownToShareFsID)
 	applyShareFileMetadata(files, wanted)
+	keepCopies = true
 	return files, nil
 }
 
