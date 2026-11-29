@@ -6,9 +6,11 @@ package core
 //  1. GET /share/tplconfig?surl=<完整id>&fields=sign,timestamp&view_mode=1
 //     → 新鲜的 sign + timestamp（无需登录态）；
 //  2. GET /share/list?shorturl=<去掉首字符>&root=1&page=1&num=100&…
-//     → share_id、uk、文件列表（fs_id/server_filename/size/isdir）；
-//     注意百度的不一致：tplconfig 用完整 id，share/list 的 shorturl 要去掉开头的 `1`；
-//  3. POST /api/sharedownload?…&sign=&timestamp=，表单
+//     → share_id、uk、文件列表（fs_id/server_filename/path/size/isdir）；
+//     文件夹/多文件分享再对每个目录用其完整 path 递归调 dir=<path>。
+//     注意百度的不一致：tplconfig 用完整 id，share/list 的 shorturl 一律去掉首字符
+//     （旧链接首字符多为 `1`，新版多文件分享可能是 `5`）；
+//  3. POST /api/sharedownload?…&sign=&timestamp=，按最多 100 个叶子文件一批提交表单
 //     encrypt=0&type=nolimit&product=share&timestamp=&uk=&primaryid=<share_id>&fid_list=[…]
 //     （带提取码的分享再带 extra={"sekey":<BDCLND 解码>}）。
 //  4. 已登录时转存到网盘 /QuickGet/tmp/<随机id>，再用 PCS
@@ -19,8 +21,9 @@ package core
 // 逆向增强（可选，私有 submodule）：注册 BaiduReverse 后第 3 步改用 encrypt=1，
 // 服务端返回加密 list，由私有实现在本地解密后直接获取 dlink，无需转存。
 //
-// 隐私与加速：真实直链的 bkt 签名已含账号权益（SVIP 满速等），下载不再带 Cookie，
-// 避免 BDUSS 流向 CDN 域。BDUSS 只用于上面 2、3、4 步网盘/PCS 域内调用。
+// 隐私与加速：sharedownload 的 d.pcs.baidu.com 直链需要网盘会话 Cookie，下载任务只带
+// 精简后的百度 Cookie；转存 PCS 302 出来的 bkt 直链签名已含账号权益，不带 Cookie。
+// BDUSS 不会流向非百度域。
 
 import (
 	"bytes"
@@ -37,9 +40,14 @@ import (
 	"unicode/utf8"
 )
 
+var baiduHost = "https://pan.baidu.com"
+
 const (
-	baiduHost  = "https://pan.baidu.com"
 	baiduAppID = "250528"
+	// 分享列表 / sharedownload / share/transfer 的实测单批上限都是 100。
+	baiduSharePageSize      = 100
+	baiduShareDownloadBatch = 100
+	baiduShareMaxDepth      = 64
 	// baiduSaveDir 是转存目录。网页 sharedownload 现在常回密文，登录态改走这条换链。
 	baiduSaveDir = "/QuickGet"
 	// baiduCleanupUA 是清理转存文件时用的浏览器 UA。
@@ -48,7 +56,7 @@ const (
 
 // baiduCookieKeep：解析只带这些 Cookie。完整页面 Cookie 里夹着统计字段，
 // 偶尔会让头非法而被整段丢弃。
-var baiduCookieKeep = []string{"BDUSS", "BDUSS_BFESS", "STOKEN", "BAIDUID", "BAIDUID_BFESS", "BDCLND", "PANWEB", "ndut_fmt"}
+var baiduCookieKeep = []string{"BDUSS", "BDUSS_BFESS", "STOKEN", "BAIDUID", "BAIDUID_BFESS", "BDCLND", "PANWEB", "ndut_fmt", "pcsett"}
 
 // BaiduReverse 是私有逆向模块的接入点：encrypt=1 请求体与加密 list 的解密。
 type BaiduReverse interface {
@@ -158,9 +166,10 @@ func IsBaiduShareURL(raw string) bool {
 
 // ParseBaiduSurls 从分享链接提取 id，返回（tplconfig 用的完整 id, share/list 用的 shorturl）。
 //
-// 百度约定分享 id 以 `1` 开头，share/list 的 shorturl 参数要去掉这第一个字符：
-// `/s/1AbcDef` → tpl `1AbcDef`，shorturl `AbcDef`。
-// `/share/init?surl=AbcDef` 的 surl 不带 `1`，tplconfig 需要补上。
+// 百度分享 id 首字符是链接版本/类型前缀，share/list 的 shorturl 参数一律去掉它：
+// `/s/1AbcDef` → tpl `1AbcDef`，shorturl `AbcDef`；
+// 新版多文件分享 `/s/5Xyz…` → tpl `5Xyz…`，shorturl `Xyz…`。
+// `/share/init?surl=AbcDef` 的旧版 surl 不带 `1`，tplconfig 需要补上。
 func ParseBaiduSurls(raw string) (string, string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme == "" {
@@ -201,7 +210,11 @@ func ParseBaiduSurls(raw string) (string, string, error) {
 	if isInit && !strings.HasPrefix(id, "1") {
 		id = "1" + id
 	}
-	return id, strings.TrimPrefix(id, "1"), nil
+	short := id
+	if len(short) > 1 {
+		short = short[1:]
+	}
+	return id, short, nil
 }
 
 // BDCLNDFromCookies 从 Cookie 头里取 BDCLND 并做百分号解码，即 sharedownload 的 extra.sekey。
@@ -421,13 +434,19 @@ func ParseTplconfig(v map[string]any) (sign, ts string, err error) {
 type ShareInfo struct {
 	ShareID, UK, Title string
 	Files              []ShareFile
+	// CurTotal 是当前目录总条目数；share/list 只在部分响应里给，能用来并行翻页。
+	CurTotal int
 }
 
 type ShareFile struct {
-	FsID  string
-	Name  string
-	Size  uint64
-	IsDir bool
+	FsID string
+	Name string
+	// Path 是分享源网盘里的绝对路径，/share/list 的 dir 参数要用它。
+	Path string
+	// RelPath 是相对分享根的路径（`/` 分隔），用于本地保留目录层级。
+	RelPath string
+	Size    uint64
+	IsDir   bool
 }
 
 // JSONAsString 统一百度接口里随机出现的数字/字符串。
@@ -466,7 +485,7 @@ func ParseShareList(v map[string]any) (ShareInfo, error) {
 	if !ok {
 		return ShareInfo{}, errors.New("share/list 缺少 uk")
 	}
-	info := ShareInfo{ShareID: shareID, UK: uk}
+	info := ShareInfo{ShareID: shareID, UK: uk, CurTotal: int(jsonUint(v["cur_total"]))}
 	if t, ok := v["title"].(string); ok {
 		info.Title = strings.Trim(t, "/")
 	}
@@ -482,9 +501,282 @@ func ParseShareList(v map[string]any) (ShareInfo, error) {
 		}
 		isDir, _ := JSONAsString(item["isdir"])
 		name, _ := item["server_filename"].(string)
-		info.Files = append(info.Files, ShareFile{FsID: fsID, Name: name, Size: jsonUint(item["size"]), IsDir: isDir == "1"})
+		path, _ := item["path"].(string)
+		info.Files = append(info.Files, ShareFile{FsID: fsID, Name: name, Path: path, Size: jsonUint(item["size"]), IsDir: isDir == "1"})
 	}
 	return info, nil
+}
+
+type shareListParams struct {
+	shorturl string
+	referer  string
+	cookies  string
+	sekey    string
+	bdstoken string
+	logid    string
+}
+
+func (s baiduSession) shareListPage(p shareListParams, dir string, root bool, page int) (ShareInfo, error) {
+	listURL := baiduHost + "/share/list?channel=chunlei&clienttype=0&web=1&app_id=" + baiduAppID +
+		"&shorturl=" + BaiduEnc(p.shorturl)
+	if root {
+		listURL += "&root=1"
+	} else {
+		listURL += "&dir=" + BaiduEnc(dir)
+	}
+	listURL += "&desc=1&showempty=0&order=time&view_mode=1&page=" + strconv.Itoa(page) + "&num=" + strconv.Itoa(baiduSharePageSize)
+	if p.bdstoken != "" {
+		listURL += "&bdstoken=" + BaiduEnc(p.bdstoken)
+	}
+	if p.logid != "" {
+		listURL += "&logid=" + BaiduEnc(p.logid)
+	}
+	// 带提取码的分享：share/list 也要携带 sekey，否则返回“提取码验证失败”。
+	if p.sekey != "" {
+		listURL += "&sekey=" + BaiduEnc(p.sekey)
+	}
+	rawList, err := s.getRaw(listURL, p.referer, p.cookies)
+	if err != nil {
+		return ShareInfo{}, err
+	}
+	listV, err := decodeJSON(rawList)
+	if err != nil {
+		return ShareInfo{}, errors.New("share/list 返回非 JSON")
+	}
+	return ParseShareList(listV)
+}
+
+func (s baiduSession) shareDirAll(p shareListParams, dir string, root bool) ([]ShareFile, ShareInfo, error) {
+	pageWithRetry := func(page int) (ShareInfo, error) {
+		info, err := s.shareListPage(p, dir, root, page)
+		// 大目录会连续翻很多页，偶发网络抖动/限流不应让整棵分享树失败。
+		for attempt := 0; err != nil && attempt < 2; attempt++ {
+			time.Sleep(time.Duration(attempt+1) * 400 * time.Millisecond)
+			info, err = s.shareListPage(p, dir, root, page)
+		}
+		return info, err
+	}
+
+	first, err := pageWithRetry(1)
+	if err != nil {
+		return nil, ShareInfo{}, err
+	}
+	all := append([]ShareFile(nil), first.Files...)
+	if first.CurTotal > len(first.Files) {
+		totalPages := (first.CurTotal + baiduSharePageSize - 1) / baiduSharePageSize
+		if totalPages > 10000 {
+			return nil, ShareInfo{}, errors.New("分享文件分页过多，已中止遍历")
+		}
+		type pageResult struct {
+			files []ShareFile
+			err   error
+		}
+		results := make([]pageResult, totalPages+1)
+		jobs := make(chan int)
+		workers := min(4, totalPages-1)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for page := range jobs {
+					info, err := pageWithRetry(page)
+					results[page] = pageResult{files: info.Files, err: err}
+				}
+			}()
+		}
+		for page := 2; page <= totalPages; page++ {
+			jobs <- page
+		}
+		close(jobs)
+		wg.Wait()
+		for page := 2; page <= totalPages; page++ {
+			if results[page].err != nil {
+				return nil, ShareInfo{}, results[page].err
+			}
+			all = append(all, results[page].files...)
+		}
+		return all, first, nil
+	}
+	if first.CurTotal > 0 || len(first.Files) < baiduSharePageSize {
+		return all, first, nil
+	}
+
+	// 老响应没有 cur_total 时退回顺序翻页，用短页判断结束。
+	for page := 2; ; page++ {
+		info, err := pageWithRetry(page)
+		if err != nil {
+			return nil, ShareInfo{}, err
+		}
+		all = append(all, info.Files...)
+		if len(info.Files) < baiduSharePageSize {
+			return all, first, nil
+		}
+		if page >= 10000 {
+			return nil, ShareInfo{}, errors.New("分享文件分页过多，已中止遍历")
+		}
+	}
+}
+
+func sharePathJoin(parent, name string) string {
+	if parent == "" || parent == "/" {
+		return "/" + name
+	}
+	return strings.TrimRight(parent, "/") + "/" + name
+}
+
+func shareRelJoin(parent, name string) string {
+	if parent == "" {
+		return name
+	}
+	return parent + "/" + name
+}
+
+// listShareRecursive 按官方客户端的行为展开多文件/文件夹分享：根目录分页列出，
+// 对每个目录再用其完整 path 递归调 /share/list?dir=…。RelPath 保留分享内层级。
+func (s baiduSession) listShareRecursive(p shareListParams) (ShareInfo, []ShareFile, error) {
+	rootFiles, info, err := s.shareDirAll(p, "/", true)
+	if err != nil {
+		return ShareInfo{}, nil, err
+	}
+	type pendingDir struct {
+		file  ShareFile
+		depth int
+	}
+	var out []ShareFile
+	var queue []pendingDir
+	push := func(f ShareFile, parentPath, parentRel string, depth int) {
+		if f.Name == "" && f.Path != "" {
+			f.Name = f.Path[strings.LastIndexByte(f.Path, '/')+1:]
+		}
+		if f.Path == "" {
+			f.Path = sharePathJoin(parentPath, f.Name)
+		}
+		f.RelPath = shareRelJoin(parentRel, f.Name)
+		out = append(out, f)
+		if f.IsDir {
+			queue = append(queue, pendingDir{file: f, depth: depth})
+		}
+	}
+	for _, f := range rootFiles {
+		push(f, "", "", 0)
+	}
+	seenDirs := map[string]bool{}
+	for len(queue) > 0 {
+		d := queue[0]
+		queue = queue[1:]
+		key := d.file.FsID
+		if key == "" {
+			key = d.file.Path
+		}
+		if seenDirs[key] {
+			continue
+		}
+		seenDirs[key] = true
+		if d.depth+1 > baiduShareMaxDepth {
+			return ShareInfo{}, nil, fmt.Errorf("分享目录层级超过 %d 层，已中止遍历", baiduShareMaxDepth)
+		}
+		children, _, err := s.shareDirAll(p, d.file.Path, false)
+		if err != nil {
+			return ShareInfo{}, nil, fmt.Errorf("展开目录 %s：%v", d.file.RelPath, err)
+		}
+		for _, child := range children {
+			push(child, d.file.Path, d.file.RelPath, d.depth+1)
+		}
+	}
+	return info, out, nil
+}
+
+func selectShareFiles(entries []ShareFile, requested []string) []ShareFile {
+	requested = compactStrings(requested)
+	if len(requested) == 0 {
+		var files []ShareFile
+		for _, f := range entries {
+			if !f.IsDir {
+				files = append(files, f)
+			}
+		}
+		return files
+	}
+	want := make(map[string]bool, len(requested))
+	for _, id := range requested {
+		want[id] = true
+	}
+	dirsByID := make(map[string]ShareFile)
+	seen := make(map[string]bool)
+	for _, f := range entries {
+		if f.IsDir {
+			dirsByID[f.FsID] = f
+		}
+	}
+	var files []ShareFile
+	inSelectedDir := func(f ShareFile) bool {
+		for id, d := range dirsByID {
+			if !want[id] {
+				continue
+			}
+			if f.RelPath == d.RelPath || strings.HasPrefix(f.RelPath, d.RelPath+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, f := range entries {
+		if f.IsDir {
+			if want[f.FsID] {
+				seen[f.FsID] = true
+			}
+			continue
+		}
+		if want[f.FsID] || inSelectedDir(f) {
+			files = append(files, f)
+			seen[f.FsID] = true
+		}
+	}
+	// 兼容旧调用方直接传叶子 fid：即使分享树遍历漏掉，也按原语义请求这个 id。
+	for _, id := range requested {
+		if !seen[id] {
+			files = append(files, ShareFile{FsID: id})
+		}
+	}
+	return files
+}
+
+func compactStrings(in []string) []string {
+	var out []string
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func shareFileMap(files []ShareFile) map[string]ShareFile {
+	out := make(map[string]ShareFile, len(files))
+	for _, f := range files {
+		out[f.FsID] = f
+	}
+	return out
+}
+
+func applyShareFileMetadata(files []ResolvedFile, entries []ShareFile) {
+	meta := shareFileMap(entries)
+	for i := range files {
+		m, ok := meta[files[i].FsID]
+		if !ok {
+			continue
+		}
+		if files[i].Filename == "" {
+			files[i].Filename = m.Name
+		}
+		if files[i].Size == 0 {
+			files[i].Size = m.Size
+		}
+		if rel := SanitizeRelativePath(m.RelPath); rel != "" {
+			files[i].RelativePath = rel
+		}
+	}
 }
 
 // BaiduRequestQuery 是第 3 步 sharedownload 的查询串。sign/timestamp 必须成对，来自 tplconfig。
@@ -658,7 +950,8 @@ func BaiduParseDlinkItems(list []any) ([]ResolvedFile, error) {
 		if name == "" {
 			name = BaiduFallbackName(dlink)
 		}
-		out = append(out, ResolvedFile{Dlink: dlink, Filename: name, Size: jsonUint(item["size"])})
+		fsid, _ := JSONAsString(item["fs_id"])
+		out = append(out, ResolvedFile{Dlink: dlink, Filename: name, Size: jsonUint(item["size"]), FsID: fsid, NeedsCookies: true})
 	}
 	if len(out) == 0 {
 		return nil, errors.New("sharedownload 响应中没有可下载的文件")
@@ -771,7 +1064,8 @@ func parseOwnDlinks(v map[string]any) ([]ResolvedFile, error) {
 			if name == "" {
 				name = BaiduFallbackName(dlink)
 			}
-			out = append(out, ResolvedFile{Dlink: dlink, Filename: name, Size: jsonUint(item["size"])})
+			fsid, _ := JSONAsString(item["fs_id"])
+			out = append(out, ResolvedFile{Dlink: dlink, Filename: name, Size: jsonUint(item["size"]), FsID: fsid})
 		}
 		if len(out) > 0 {
 			break
@@ -810,23 +1104,9 @@ func shortID() string {
 	return fmt.Sprintf("%08x", uint64(time.Now().UnixNano())&0xFFFFFFFF)
 }
 
-func (s baiduSession) dlinkViaTransfer(referer, cookies, bdstoken, uk, shareID string, fids []string, sekey string, sizes map[string]uint64) ([]ResolvedFile, error) {
-	if err := s.ensureSaveDir(referer, cookies, bdstoken, baiduSaveDir); err != nil {
-		return nil, err
-	}
-	tmpParent := baiduSaveDir + "/tmp"
-	if err := s.ensureSaveDir(referer, cookies, bdstoken, tmpParent); err != nil {
-		return nil, err
-	}
-	// 每次转存用唯一子目录，避免同名文件冲突，也便于下载后清理。百度网盘不允许以点号
-	// 开头的目录名（如 .tmp），否则会自动退化在根目录创建 QuickGet_日期 文件夹。
-	tmpDir := tmpParent + "/" + shortID()
-	if err := s.ensureSaveDir(referer, cookies, bdstoken, tmpDir); err != nil {
-		return nil, err
-	}
+func (s baiduSession) transferShareBatch(referer, cookies, bdstoken, uk, shareID string, fids []string, sekey, tmpDir string) ([]transferred, error) {
 	body := fmt.Sprintf("fsidlist=%%5B%s%%5D&path=%s", strings.Join(fids, ","), BaiduEnc(tmpDir))
 	lastErr := errors.New("转存失败")
-	var dest []transferred
 	for _, async := range []string{"0", "1"} {
 		q := fmt.Sprintf("shareid=%s&from=%s&ondup=newcopy&async=%s&channel=chunlei&clienttype=0&web=1&app_id=%s", BaiduEnc(shareID), BaiduEnc(uk), async, baiduAppID)
 		if t := strings.TrimSpace(bdstoken); t != "" {
@@ -842,26 +1122,61 @@ func (s baiduSession) dlinkViaTransfer(referer, cookies, bdstoken, uk, shareID s
 		}
 		logf("百度转存 async=%s：%s", async, TruncateHead(jsonText(v), 400))
 		if d, err := parseTransferDest(v); err == nil {
-			dest = d
-			break
+			return d, nil
 		} else {
 			lastErr = err
 		}
 	}
-	if dest == nil {
-		return nil, lastErr
+	return nil, lastErr
+}
+
+func (s baiduSession) dlinkViaTransfer(referer, cookies, bdstoken, uk, shareID string, wanted []ShareFile, sekey string) ([]ResolvedFile, error) {
+	if err := s.ensureSaveDir(referer, cookies, bdstoken, baiduSaveDir); err != nil {
+		return nil, err
+	}
+	tmpParent := baiduSaveDir + "/tmp"
+	if err := s.ensureSaveDir(referer, cookies, bdstoken, tmpParent); err != nil {
+		return nil, err
+	}
+	// 每次转存用唯一子目录，避免同名文件冲突，也便于下载后清理。百度网盘不允许以点号
+	// 开头的目录名（如 .tmp），否则会自动退化在根目录创建 QuickGet_日期 文件夹。
+	tmpDir := tmpParent + "/" + shortID()
+	if err := s.ensureSaveDir(referer, cookies, bdstoken, tmpDir); err != nil {
+		return nil, err
+	}
+	metaByID := shareFileMap(wanted)
+	var fids []string
+	for _, f := range wanted {
+		if strings.TrimSpace(f.FsID) != "" {
+			fids = append(fids, f.FsID)
+		}
+	}
+	if len(fids) == 0 {
+		return nil, errors.New("没有可转存的文件")
+	}
+	var dest []transferred
+	for start := 0; start < len(fids); start += baiduShareDownloadBatch {
+		end := min(start+baiduShareDownloadBatch, len(fids))
+		d, err := s.transferShareBatch(referer, cookies, bdstoken, uk, shareID, fids[start:end], sekey, tmpDir)
+		if err != nil {
+			return nil, err
+		}
+		dest = append(dest, d...)
 	}
 
 	var paths, fsids []string
 	var items []pcsItem
+	ownToShareFsID := make(map[string]string, len(dest))
 	for _, d := range dest {
 		if d.toPath != "" {
 			paths = append(paths, d.toPath)
-			// 用分享侧 from_fs_id 查回 size（转存响应本身不带 size）。
-			items = append(items, pcsItem{path: d.toPath, size: sizes[d.fromFsID]})
+			// 用分享侧 from_fs_id 查回大小与原始相对路径（转存响应本身不带 size）。
+			meta := metaByID[d.fromFsID]
+			items = append(items, pcsItem{path: d.toPath, size: meta.Size, fsID: d.fromFsID, relPath: meta.RelPath})
 		}
 		if d.toFsID != "" {
 			fsids = append(fsids, d.toFsID)
+			ownToShareFsID[d.toFsID] = d.fromFsID
 		}
 	}
 	// 优先走 PCS download：BDUSS + 安卓 UA → 302 真实直链（*.baidupcs.com?bkt=…）。
@@ -873,6 +1188,8 @@ func (s baiduSession) dlinkViaTransfer(referer, cookies, bdstoken, uk, shareID s
 		case err != nil:
 			logf("百度 PCS download 失败：%v，回退 filemetas", err)
 		case len(files) > 0:
+			restoreShareFsIDs(files, ownToShareFsID)
+			applyShareFileMetadata(files, wanted)
 			return files, nil
 		default:
 			logf("百度 PCS download 返回空，回退 filemetas")
@@ -906,17 +1223,32 @@ func (s baiduSession) dlinkViaTransfer(referer, cookies, bdstoken, uk, shareID s
 		if err != nil {
 			return nil, err
 		}
-		return parseOwnDlinks(dl)
+		files, err = parseOwnDlinks(dl)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(files) == 0 {
 		return nil, errors.New("转存成功但没拿到直链")
 	}
+	restoreShareFsIDs(files, ownToShareFsID)
+	applyShareFileMetadata(files, wanted)
 	return files, nil
 }
 
+func restoreShareFsIDs(files []ResolvedFile, ownToShare map[string]string) {
+	for i := range files {
+		if shareFsID, ok := ownToShare[files[i].FsID]; ok && shareFsID != "" {
+			files[i].FsID = shareFsID
+		}
+	}
+}
+
 type pcsItem struct {
-	path string
-	size uint64
+	path    string
+	size    uint64
+	fsID    string
+	relPath string
 }
 
 // pcsDownloadLink 用 PCS file?method=download 换真实直链。
@@ -952,7 +1284,14 @@ func pcsDownloadLink(cookies string, items []pcsItem) ([]ResolvedFile, error) {
 		} else {
 			name = BaiduFallbackName(loc)
 		}
-		out = append(out, ResolvedFile{Dlink: loc, Filename: name, Size: it.size, TransferPath: it.path})
+		out = append(out, ResolvedFile{
+			Dlink:        loc,
+			Filename:     name,
+			Size:         it.size,
+			FsID:         it.fsID,
+			RelativePath: SanitizeRelativePath(it.relPath),
+			TransferPath: it.path,
+		})
 	}
 	return out, nil
 }
@@ -1145,102 +1484,129 @@ func BaiduResolveShare(req NetdiskRequest, rawCookies, ua string) ([]ResolvedFil
 		}
 	}
 
-	// 3. sign + timestamp（verify 之后用更新后的 Cookie，新分享也能成功）。
-	tplURL := baiduHost + "/share/tplconfig?surl=" + tplSurl + "&fields=sign,timestamp&view_mode=1&channel=chunlei&clienttype=0&web=1&app_id=" + baiduAppID
-	if bdstoken != "" {
-		tplURL += "&bdstoken=" + BaiduEnc(bdstoken)
-	}
-	if logid != "" {
-		tplURL += "&logid=" + BaiduEnc(logid)
-	}
-	tpl, err := s.getJSON(tplURL, req.ShareURL, cookies)
-	if err != nil {
-		return nil, err
-	}
-	sign, timestamp, err := ParseTplconfig(tpl)
-	if err != nil {
-		return nil, fmt.Errorf("tplconfig：%v", err)
-	}
-
-	// 4. 分享信息 + 文件列表。
-	listURL := baiduHost + "/share/list?channel=chunlei&clienttype=0&web=1&app_id=" + baiduAppID +
-		"&shorturl=" + listSurl + "&root=1&desc=1&showempty=0&order=time&view_mode=1&page=1&num=100"
-	if bdstoken != "" {
-		listURL += "&bdstoken=" + BaiduEnc(bdstoken)
-	}
-	if logid != "" {
-		listURL += "&logid=" + BaiduEnc(logid)
-	}
-	// 带提取码的分享：share/list 也要携带 sekey，否则返回"提取码验证失败"。
-	if sekey != "" {
-		listURL += "&sekey=" + BaiduEnc(sekey)
-	}
-	logf("百度 share/list URL：%s", listURL)
-	rawList, err := s.getRaw(listURL, req.ShareURL, cookies)
+	// 4. 分享信息 + 递归文件列表。官方客户端对多文件/文件夹分享也是先展开目录，
+	//    再按叶子文件批量换直链；dir 参数必须用列表项里的完整 path。
+	info, entries, err := s.listShareRecursive(shareListParams{
+		shorturl: listSurl, referer: req.ShareURL, cookies: cookies,
+		sekey: sekey, bdstoken: bdstoken, logid: logid,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("share/list：%v", err)
 	}
-	logf("百度 share/list 原始响应：%s", TruncateHead(rawList, 300))
-	listV, err := decodeJSON(rawList)
-	if err != nil {
-		return nil, errors.New("share/list 返回非 JSON")
-	}
-	info, err := ParseShareList(listV)
-	if err != nil {
-		return nil, fmt.Errorf("share/list：%v", err)
-	}
+	logf("百度分享遍历完成：%d 个条目", len(entries))
 
-	// 选定要下的文件：显式 fids 优先，否则全部非目录条目。
-	wanted := req.Fids
-	if len(wanted) == 0 {
-		for _, f := range info.Files {
-			if !f.IsDir {
-				wanted = append(wanted, f.FsID)
-			}
+	// 选定要下的文件：显式 fids 可选中文件或目录；空 = 全部叶子文件。
+	wantedFiles := selectShareFiles(entries, req.Fids)
+	if len(wantedFiles) == 0 {
+		return nil, errors.New("分享里没有可下载的文件")
+	}
+	var wanted []string
+	seenWanted := make(map[string]bool, len(wantedFiles))
+	for _, f := range wantedFiles {
+		if f.FsID != "" && !seenWanted[f.FsID] {
+			seenWanted[f.FsID] = true
+			wanted = append(wanted, f.FsID)
 		}
 	}
 	if len(wanted) == 0 {
-		return nil, errors.New("分享里没有可下载的文件（文件夹暂不支持，请选中具体文件）")
+		return nil, errors.New("分享里没有可下载的文件")
 	}
+
+	// 目录可能很大，sign/timestamp 在展开完成后再取，避免递归枚举期间过期。
+	fetchShareSign := func() (string, string, error) {
+		tplURL := baiduHost + "/share/tplconfig?surl=" + tplSurl + "&fields=sign,timestamp&view_mode=1&channel=chunlei&clienttype=0&web=1&app_id=" + baiduAppID
+		if bdstoken != "" {
+			tplURL += "&bdstoken=" + BaiduEnc(bdstoken)
+		}
+		if logid != "" {
+			tplURL += "&logid=" + BaiduEnc(logid)
+		}
+		tpl, err := s.getJSON(tplURL, req.ShareURL, cookies)
+		if err != nil {
+			return "", "", err
+		}
+		sign, timestamp, err := ParseTplconfig(tpl)
+		if err != nil {
+			return "", "", fmt.Errorf("tplconfig：%v", err)
+		}
+		return sign, timestamp, nil
+	}
+	sign, timestamp, err := fetchShareSign()
+	if err != nil {
+		return nil, err
+	}
+	signAt := time.Now()
 
 	// 5. 换直链。注册了逆向模块时用 encrypt=1 + 本地解密，直链可直接下载，无需转存；
-	//    否则 encrypt=0 请求明文 list，服务端仍回密文时转存回退。
-	dlURL := baiduHost + "/api/sharedownload?" + baiduRequestQueryFull(sign, timestamp, bdstoken, logid, jsToken)
-	var body string
-	if r := currentBaiduReverse(); r != nil {
-		body, err = r.FormBodyEncrypted(timestamp, info.UK, info.ShareID, wanted, sekey)
-	} else {
-		body, err = BaiduFormBody(timestamp, info.UK, info.ShareID, wanted, sekey)
-	}
-	if err != nil {
-		return nil, err
-	}
-	status, text, err := s.postForm(dlURL, req.ShareURL, cookies, body)
-	if err != nil {
-		return nil, err
-	}
-	if isSuccess(status) {
-		files, err := BaiduParseResponse(text)
-		switch {
-		case err != nil:
-			logf("百度 sharedownload 解析失败：%v，尝试转存回退", err)
-		case len(files) > 0:
-			logf("百度 sharedownload 成功，%d 个文件", len(files))
-			return files, nil
-		default:
-			logf("百度 sharedownload 成功但文件列表为空")
+	//    否则 encrypt=0 请求明文 list，服务端仍回密文时转存回退。多文件按 100 个一批，
+	//    响应顺序不保证与请求一致，因此用 fs_id 对回目录层级。
+	var resolved []ResolvedFile
+	sharedownloadOK := true
+	for start := 0; start < len(wanted); start += baiduShareDownloadBatch {
+		end := min(start+baiduShareDownloadBatch, len(wanted))
+		batch := wanted[start:end]
+		// 海量文件会跑很多批；sign/timestamp 快到期时刷新一次，避免后半段批量失败。
+		if time.Since(signAt) > 2*time.Minute {
+			sign, timestamp, err = fetchShareSign()
+			if err != nil {
+				return nil, err
+			}
+			signAt = time.Now()
 		}
-	} else {
-		logf("百度 sharedownload HTTP %d，尝试转存回退", status)
+		dlURL := baiduHost + "/api/sharedownload?" + baiduRequestQueryFull(sign, timestamp, bdstoken, logid, jsToken)
+		var body string
+		if r := currentBaiduReverse(); r != nil {
+			body, err = r.FormBodyEncrypted(timestamp, info.UK, info.ShareID, batch, sekey)
+		} else {
+			body, err = BaiduFormBody(timestamp, info.UK, info.ShareID, batch, sekey)
+		}
+		if err != nil {
+			return nil, err
+		}
+		var status int
+		var text string
+		var postErr error
+		for attempt := 0; attempt < 3; attempt++ {
+			status, text, postErr = s.postForm(dlURL, req.ShareURL, cookies, body)
+			if postErr == nil && isSuccess(status) {
+				break
+			}
+			if attempt < 2 {
+				time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+			}
+		}
+		if postErr != nil {
+			return nil, postErr
+		}
+		if !isSuccess(status) {
+			logf("百度 sharedownload HTTP %d，尝试转存回退", status)
+			sharedownloadOK = false
+			break
+		}
+		files, parseErr := BaiduParseResponse(text)
+		switch {
+		case parseErr != nil:
+			logf("百度 sharedownload 解析失败：%v，尝试转存回退", parseErr)
+			sharedownloadOK = false
+		case len(files) < len(batch):
+			logf("百度 sharedownload 只返回 %d/%d 个文件，尝试转存回退", len(files), len(batch))
+			sharedownloadOK = false
+		default:
+			applyShareFileMetadata(files, wantedFiles)
+			resolved = append(resolved, files...)
+		}
+		if !sharedownloadOK {
+			break
+		}
+	}
+	if sharedownloadOK && len(resolved) == len(wanted) {
+		logf("百度 sharedownload 成功，%d 个文件", len(resolved))
+		return resolved, nil
 	}
 
 	// 6. 回退：转存到网盘临时目录再走 PCS download（需要 BDUSS 登录态）。
 	if HasBDUSS(cookies) {
-		sizes := make(map[string]uint64, len(info.Files))
-		for _, f := range info.Files {
-			sizes[f.FsID] = f.Size
-		}
-		files, err := s.dlinkViaTransfer(req.ShareURL, cookies, bdstoken, info.UK, info.ShareID, wanted, sekey, sizes)
+		files, err := s.dlinkViaTransfer(req.ShareURL, cookies, bdstoken, info.UK, info.ShareID, wantedFiles, sekey)
 		switch {
 		case err != nil:
 			logf("百度转存换链失败：%v", err)

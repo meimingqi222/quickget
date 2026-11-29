@@ -100,7 +100,11 @@ func TestClipboardSkipsKnownCompletedOrActiveURLs(t *testing.T) {
 }
 
 func TestTransferDirAndCleanupScoping(t *testing.T) {
-	dir, ok := TransferDir("/QuickGet/.tmp/abc123/a.zip")
+	dir, ok := TransferDir("/QuickGet/tmp/abc123/a.zip")
+	if !ok || dir != "/QuickGet/tmp/abc123" {
+		t.Fatalf("dir=%q ok=%v", dir, ok)
+	}
+	dir, ok = TransferDir("/QuickGet/.tmp/abc123/a.zip")
 	if !ok || dir != "/QuickGet/.tmp/abc123" {
 		t.Fatalf("dir=%q ok=%v", dir, ok)
 	}
@@ -179,5 +183,25 @@ func TestRootRenderAndSelectionFlow(t *testing.T) {
 	img := ui.Render(r.Render, 1040, 680, 1.0)
 	if img == nil || img.Bounds().Dx() != 1040 {
 		t.Fatal("render failed")
+	}
+}
+
+func TestAddCaptureBatchReservesDuplicateNames(t *testing.T) {
+	dir := t.TempDir()
+	settings := core.DefaultSettings()
+	settings.SaveDir = dir
+	r := NewRoot(settings, nil, nil, nil)
+	added := r.addCaptureBatch([]core.CaptureJob{
+		{URL: "https://example.com/1", Filename: "dir/file.zip"},
+		{URL: "https://example.com/2", Filename: "dir/file.zip"},
+	})
+	if added != 2 {
+		t.Fatalf("added=%d", added)
+	}
+	if r.tasks[0].Filename == r.tasks[1].Filename {
+		t.Fatalf("duplicate filenames: %q", r.tasks[0].Filename)
+	}
+	if r.tasks[0].Filename != "dir/file.zip" || r.tasks[1].Filename != "dir/file (1).zip" {
+		t.Fatalf("filenames=%q,%q", r.tasks[0].Filename, r.tasks[1].Filename)
 	}
 }

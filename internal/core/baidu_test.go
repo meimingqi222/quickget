@@ -1,6 +1,10 @@
 package core
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -21,6 +25,7 @@ func TestSurlParsingMatchesHAR(t *testing.T) {
 		shareURL: {"1AbcDefGhiJklMnoPqrStu", "AbcDefGhiJklMnoPqrStu"},
 		"https://pan.baidu.com/share/init?surl=AbcDefGhiJklMnoPqrStu": {"1AbcDefGhiJklMnoPqrStu", "AbcDefGhiJklMnoPqrStu"},
 		"https://pan.baidu.com/s/1S_iAIOiM2qx2jD5XIQ2dug":             {"1S_iAIOiM2qx2jD5XIQ2dug", "S_iAIOiM2qx2jD5XIQ2dug"},
+		"https://pan.baidu.com/s/5PxjCBRi1-R3wUh6Ahyy9dg":             {"5PxjCBRi1-R3wUh6Ahyy9dg", "PxjCBRi1-R3wUh6Ahyy9dg"},
 	}
 	for in, want := range cases {
 		id, short, err := ParseBaiduSurls(in)
@@ -68,7 +73,7 @@ func TestParsesShareListLikeHAR(t *testing.T) {
 	info, err := ParseShareList(mustJSON(t, `{"errno":0,"title":"/DemoApp/test.zip",
 		"list":[{"category":"6","fs_id":"123456789012345","isdir":"0","path":"/a/b.zip","server_filename":"test.zip","size":"147690113"},
 		        {"fs_id":"999","isdir":"1","server_filename":"目录","size":"0"}],
-		"share_id":10000000001,"uk":1000000001}`))
+		"share_id":10000000001,"uk":1000000001,"cur_total":202}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +82,12 @@ func TestParsesShareListLikeHAR(t *testing.T) {
 	}
 	if info.Files[0].IsDir || info.Files[0].Size != 147_690_113 || !info.Files[1].IsDir {
 		t.Fatalf("got %+v", info.Files)
+	}
+	if info.Files[0].Path != "/a/b.zip" {
+		t.Fatalf("path not kept: %+v", info.Files[0])
+	}
+	if info.CurTotal != 202 {
+		t.Fatalf("cur_total=%d", info.CurTotal)
 	}
 }
 
@@ -140,6 +151,12 @@ func TestParsesPlaintextDlinkList(t *testing.T) {
 	if files[0].Filename != "演示.zip" || files[0].Size != 147_690_113 || files[0].Dlink != "https://data.d.baiduce.com/file/a?fid=x&sig=y" {
 		t.Fatalf("got %+v", files[0])
 	}
+	if files[0].FsID != "123456789012345" {
+		t.Fatalf("fs_id not kept: %+v", files[0])
+	}
+	if !files[0].NeedsCookies {
+		t.Fatalf("sharedownload dlink must carry session cookies: %+v", files[0])
+	}
 }
 
 func TestUnescapesAmpEntitiesAndFallsBackToPathName(t *testing.T) {
@@ -153,6 +170,96 @@ func TestSkipsDirEntriesAndMissingDlinks(t *testing.T) {
 	files, err := BaiduParseResponse(`{"errno":0,"list":[{"isdir":1,"server_filename":"目录","size":0,"dlink":""},{"server_filename":"a.zip","size":"3","dlink":"https://d/a"}]}`)
 	if err != nil || len(files) != 1 || files[0].Filename != "a.zip" || files[0].Size != 3 {
 		t.Fatalf("got %+v %v", files, err)
+	}
+}
+
+func TestSelectShareFilesExpandsDirectories(t *testing.T) {
+	entries := []ShareFile{
+		{FsID: "1", Name: "资料", RelPath: "资料", IsDir: true},
+		{FsID: "2", Name: "a.txt", RelPath: "资料/a.txt", Size: 3},
+		{FsID: "3", Name: "b.zip", RelPath: "b.zip", Size: 9},
+	}
+	all := selectShareFiles(entries, nil)
+	if len(all) != 2 || all[0].FsID != "2" || all[1].FsID != "3" {
+		t.Fatalf("all=%+v", all)
+	}
+	selected := selectShareFiles(entries, []string{"1"})
+	if len(selected) != 1 || selected[0].FsID != "2" {
+		t.Fatalf("selected=%+v", selected)
+	}
+	direct := selectShareFiles(entries, []string{"3"})
+	if len(direct) != 1 || direct[0].FsID != "3" {
+		t.Fatalf("direct=%+v", direct)
+	}
+}
+
+func TestApplyShareFileMetadataKeepsRelativePath(t *testing.T) {
+	files := []ResolvedFile{{FsID: "2", Filename: "a.txt", Dlink: "https://d/a"}}
+	applyShareFileMetadata(files, []ShareFile{{FsID: "2", Name: "a.txt", RelPath: "资料/a.txt", Size: 3}})
+	if files[0].RelativePath != "资料/a.txt" || files[0].Size != 3 || files[0].LocalName() != "资料/a.txt" {
+		t.Fatalf("got %+v", files[0])
+	}
+}
+
+func TestListShareRecursivePaginatesLargeFolder(t *testing.T) {
+	oldHost := baiduHost
+	defer func() { baiduHost = oldHost }()
+
+	const total = 205
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/share/list" {
+			http.NotFound(w, r)
+			return
+		}
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		if q.Get("root") == "1" {
+			fmt.Fprint(w, `{"errno":0,"share_id":11,"uk":22,"cur_total":1,"list":[{"fs_id":"1","isdir":"1","server_filename":"root","path":"/root","size":"0"}]}`)
+			return
+		}
+		if q.Get("dir") != "/root" {
+			fmt.Fprint(w, `{"errno":-9}`)
+			return
+		}
+		page, _ := strconv.Atoi(q.Get("page"))
+		if page < 1 {
+			page = 1
+		}
+		start := (page - 1) * baiduSharePageSize
+		var items strings.Builder
+		for i := start; i < total && i < start+baiduSharePageSize; i++ {
+			if items.Len() > 0 {
+				items.WriteByte(',')
+			}
+			fmt.Fprintf(&items, `{"fs_id":"%d","isdir":"0","server_filename":"f%03d.txt","path":"/root/f%03d.txt","size":"%d"}`, 1000+i, i, i, i)
+		}
+		fmt.Fprintf(w, `{"errno":0,"share_id":11,"uk":22,"cur_total":%d,"list":[%s]}`, total, items.String())
+	}))
+	defer server.Close()
+	baiduHost = server.URL
+
+	client, err := NewHTTPClient("test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, entries, err := (baiduSession{client}).listShareRecursive(shareListParams{shorturl: "abc", referer: server.URL + "/s/1abc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.ShareID != "11" || info.UK != "22" {
+		t.Fatalf("info=%+v", info)
+	}
+	var leaves []ShareFile
+	for _, f := range entries {
+		if !f.IsDir {
+			leaves = append(leaves, f)
+		}
+	}
+	if len(entries) != total+1 || len(leaves) != total {
+		t.Fatalf("entries=%d leaves=%d", len(entries), len(leaves))
+	}
+	if leaves[0].RelPath != "root/f000.txt" || leaves[total-1].RelPath != "root/f204.txt" {
+		t.Fatalf("first=%q last=%q", leaves[0].RelPath, leaves[total-1].RelPath)
 	}
 }
 

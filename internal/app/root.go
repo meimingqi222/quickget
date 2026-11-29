@@ -337,6 +337,50 @@ func (r *Root) AddCapture(job core.CaptureJob) {
 	r.ingestCapture(job, core.StatusQueued)
 }
 
+func newCaptureTask(job core.CaptureJob, status core.TaskStatus, saveDir string, connections uint32, reserved map[string]bool) (core.Task, bool) {
+	u := strings.TrimSpace(job.URL)
+	if u == "" {
+		return core.Task{}, false
+	}
+	proto := core.DetectProtocol(u)
+	if proto == core.ProtocolUnknown {
+		return core.Task{}, false
+	}
+	filenameRaw := strings.TrimSpace(job.Filename)
+	if filenameRaw == "" {
+		switch proto {
+		case core.ProtocolHLS:
+			filenameRaw = core.DefaultHLSFilename(u)
+		case core.ProtocolMagnet:
+			filenameRaw = core.FilenameFromSource(u)
+		default:
+			filenameRaw = core.FilenameFromURL(u)
+		}
+	}
+	filename, dest := core.UniquePathReserved(saveDir, filenameRaw, reserved)
+	outputDir := ""
+	if proto == core.ProtocolMagnet {
+		outputDir = dest
+	}
+	return core.Task{
+		ID:             uuid.NewString(),
+		URL:            u,
+		Filename:       filename,
+		SaveDir:        saveDir,
+		Protocol:       proto,
+		Status:         status,
+		Connections:    connections,
+		CreatedAt:      time.Now().Unix(),
+		Referer:        job.Referer,
+		Cookies:        job.Cookies,
+		UserAgent:      job.UA,
+		OutputDir:      outputDir,
+		MaxPartSize:    job.MaxPartSize,
+		CleanupPaths:   job.CleanupPaths,
+		CleanupCookies: job.CleanupCookies,
+	}, true
+}
+
 func (r *Root) ingestCapture(job core.CaptureJob, status core.TaskStatus) {
 	if job.Netdisk != nil {
 		r.ingestNetdisk(*job.Netdisk, job.UA, job.Cookies)
@@ -346,8 +390,7 @@ func (r *Root) ingestCapture(job core.CaptureJob, status core.TaskStatus) {
 	if u == "" {
 		return
 	}
-	proto := core.DetectProtocol(u)
-	if proto == core.ProtocolUnknown {
+	if core.DetectProtocol(u) == core.ProtocolUnknown {
 		r.status = core.Bilingual(view.TrStatusBadURL)
 		r.changed()
 		return
@@ -370,44 +413,15 @@ func (r *Root) ingestCapture(job core.CaptureJob, status core.TaskStatus) {
 		r.changed()
 		return
 	}
-	filenameRaw := strings.TrimSpace(job.Filename)
-	if filenameRaw == "" {
-		switch proto {
-		case core.ProtocolHLS:
-			filenameRaw = core.DefaultHLSFilename(u)
-		case core.ProtocolMagnet:
-			filenameRaw = core.FilenameFromSource(u)
-		default:
-			filenameRaw = core.FilenameFromURL(u)
-		}
-	}
-	filename, dest := core.UniquePath(r.settings.SaveDir, filenameRaw)
-	outputDir := ""
-	if proto == core.ProtocolMagnet {
-		outputDir = dest
-	}
-	task := core.Task{
-		ID:             uuid.NewString(),
-		URL:            u,
-		Filename:       filename,
-		SaveDir:        r.settings.SaveDir,
-		Protocol:       proto,
-		Status:         status,
-		Connections:    r.settings.ConnectionsClamped(),
-		CreatedAt:      time.Now().Unix(),
-		Referer:        job.Referer,
-		Cookies:        job.Cookies,
-		UserAgent:      job.UA,
-		OutputDir:      outputDir,
-		MaxPartSize:    job.MaxPartSize,
-		CleanupPaths:   job.CleanupPaths,
-		CleanupCookies: job.CleanupCookies,
+	task, ok := newCaptureTask(job, status, r.settings.SaveDir, r.settings.ConnectionsClamped(), nil)
+	if !ok {
+		return
 	}
 	r.tasks = slices.Insert(r.tasks, 0, task)
 	if status == core.StatusPaused {
-		r.status = core.Bilingual(func(l core.Language) string { return view.TrStatusPaused(l, filename) })
+		r.status = core.Bilingual(func(l core.Language) string { return view.TrStatusPaused(l, task.Filename) })
 	} else {
-		r.status = core.Bilingual(func(l core.Language) string { return view.TrStatusAdded(l, filename) })
+		r.status = core.Bilingual(func(l core.Language) string { return view.TrStatusAdded(l, task.Filename) })
 	}
 	r.Persist()
 	r.PumpQueue()
@@ -415,6 +429,35 @@ func (r *Root) ingestCapture(job core.CaptureJob, status core.TaskStatus) {
 		r.raiseWindow()
 	}
 	r.changed()
+}
+
+// addCaptureBatch 一次落一批已解析文件。文件夹型分享可能展开出成千上万个文件，
+// 逐个 AddCapture 会对每个文件都 Persist/PumpQueue/notify，形成明显卡顿。
+func (r *Root) addCaptureBatch(jobs []core.CaptureJob) int {
+	reserved := make(map[string]bool, len(r.tasks)+len(jobs))
+	for _, task := range r.tasks {
+		reserved[core.PathReservationKey(task.SaveDir, task.Filename)] = true
+	}
+	tasks := make([]core.Task, 0, len(jobs))
+	for _, job := range jobs {
+		if task, ok := newCaptureTask(job, core.StatusQueued, r.settings.SaveDir, r.settings.ConnectionsClamped(), reserved); ok {
+			tasks = append(tasks, task)
+		}
+	}
+	if len(tasks) == 0 {
+		return 0
+	}
+	merged := make([]core.Task, 0, len(tasks)+len(r.tasks))
+	merged = append(merged, tasks...)
+	merged = append(merged, r.tasks...)
+	r.tasks = merged
+	r.Persist()
+	r.PumpQueue()
+	if r.raiseWindow != nil {
+		r.raiseWindow()
+	}
+	r.changed()
+	return len(tasks)
 }
 
 func (r *Root) ingestNetdisk(nd core.NetdiskRequest, ua, cookies string) {
@@ -466,9 +509,14 @@ func (r *Root) applyNetdiskResult(
 		fileUA = ua
 	}
 	maxPart := provider.MaxPartSize()
-	var added, known int
+	downloadCookies := netdiskCookies
+	if provider.ID() == "baidu" {
+		downloadCookies = core.SelectBaiduCookies(downloadCookies)
+	}
+	var known int
+	var jobs []core.CaptureJob
 	for _, f := range files {
-		if unused, ok := r.adoptNetdiskFile(referer, f, fileUA, maxPart, netdiskCookies); ok {
+		if unused, ok := r.adoptNetdiskFile(referer, f, fileUA, maxPart, downloadCookies, netdiskCookies); ok {
 			known++
 			if len(unused) > 0 {
 				r.scheduleOrphanTransferCleanup(unused, netdiskCookies)
@@ -481,17 +529,22 @@ func (r *Root) applyNetdiskResult(
 			cleanup = []string{f.TransferPath}
 			cleanupCookies = netdiskCookies
 		}
-		r.AddCapture(core.CaptureJob{
+		var cookies string
+		if f.NeedsCookies {
+			cookies = downloadCookies
+		}
+		jobs = append(jobs, core.CaptureJob{
 			URL:            f.Dlink,
 			Referer:        referer,
 			UA:             fileUA,
-			Filename:       f.Filename,
+			Cookies:        cookies,
+			Filename:       f.LocalName(),
 			MaxPartSize:    maxPart,
 			CleanupPaths:   cleanup,
 			CleanupCookies: cleanupCookies,
 		})
-		added++
 	}
+	added := r.addCaptureBatch(jobs)
 	if added == 0 {
 		r.status = core.Bilingual(func(l core.Language) string { return view.TrNetdiskAlready(l, name, known) })
 	} else {
@@ -503,10 +556,11 @@ func (r *Root) applyNetdiskResult(
 	}
 }
 
-func (r *Root) adoptNetdiskFile(referer string, file core.ResolvedFile, ua string, maxPartSize uint64, cleanupCookies string) ([]string, bool) {
+func (r *Root) adoptNetdiskFile(referer string, file core.ResolvedFile, ua string, maxPartSize uint64, downloadCookies, cleanupCookies string) ([]string, bool) {
 	idx := -1
+	localName := file.LocalName()
 	for i := range r.tasks {
-		if r.tasks[i].Referer == referer && r.tasks[i].Filename == file.Filename {
+		if r.tasks[i].Referer == referer && r.tasks[i].Filename == localName {
 			idx = i
 			break
 		}
@@ -518,6 +572,11 @@ func (r *Root) adoptNetdiskFile(referer string, file core.ResolvedFile, ua strin
 	requeue := func() {
 		task.URL = file.Dlink
 		task.UserAgent = ua
+		if file.NeedsCookies {
+			task.Cookies = downloadCookies
+		} else {
+			task.Cookies = ""
+		}
 		task.MaxPartSize = maxPartSize
 		if file.TransferPath != "" {
 			task.CleanupPaths = []string{file.TransferPath}
@@ -1632,18 +1691,20 @@ func StatusAfterEnginePause(pauseStillWanted bool) core.TaskStatus {
 	return core.StatusQueued
 }
 
-// TransferDir 提取 QuickGet 自己创建的百度转存目录（形如 /QuickGet/.tmp/<随机目录>/<文件>）。
+// TransferDir 提取 QuickGet 自己创建的百度转存目录（形如 /QuickGet/tmp/<随机目录>/<文件>）。
 func TransferDir(path string) (string, bool) {
-	const marker = "/QuickGet/.tmp/"
-	rest, ok := strings.CutPrefix(path, marker)
-	if !ok {
-		return "", false
+	for _, marker := range []string{"/QuickGet/tmp/", "/QuickGet/.tmp/"} {
+		rest, ok := strings.CutPrefix(path, marker)
+		if !ok {
+			continue
+		}
+		name, _, _ := strings.Cut(rest, "/")
+		if name == "" {
+			continue
+		}
+		return marker + name, true
 	}
-	name, _, _ := strings.Cut(rest, "/")
-	if name == "" {
-		return "", false
-	}
-	return marker + name, true
+	return "", false
 }
 
 func ClipboardURLsAreKnown(tasks []core.Task, urls []string) bool {

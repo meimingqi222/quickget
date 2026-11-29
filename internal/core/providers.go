@@ -40,9 +40,23 @@ type ResolvedFile struct {
 	Dlink    string
 	Filename string
 	Size     uint64
+	// FsID 是网盘侧文件 id。sharedownload 批量返回顺序不保证与请求一致，靠它对回分享列表。
+	FsID string
+	// RelativePath 是分享目录内的相对路径（用 `/` 分隔）；空 = 单文件或平铺保存。
+	RelativePath string
+	// NeedsCookies 表示 dlink 需要网盘会话 Cookie（分享直链常见）；转存后的 bkt 直链不需要。
+	NeedsCookies bool
 	// TransferPath 是转存到网盘的路径。下载完成后用于清理网盘临时文件；
 	// 空 = 非转存方式获取的直链，无需清理。
 	TransferPath string
+}
+
+// LocalName 是本地保存用的相对文件名；目录分享保留层级，普通文件就是文件名。
+func (f ResolvedFile) LocalName() string {
+	if f.RelativePath != "" {
+		return f.RelativePath
+	}
+	return f.Filename
 }
 
 // Speed 是该身份下直链的服务端限速水平，由账号权益决定，客户端无法绕过。

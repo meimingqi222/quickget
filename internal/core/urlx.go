@@ -313,6 +313,22 @@ func SanitizeFilename(name string) string {
 	return s
 }
 
+// SanitizeRelativePath 清洗网盘目录层级里的每一级，拒绝 `..` / 绝对路径逃出保存目录。
+func SanitizeRelativePath(path string) string {
+	var parts []string
+	for _, part := range strings.Split(strings.ReplaceAll(path, `\`, "/"), "/") {
+		clean := SanitizeFilename(part)
+		if clean == "" {
+			continue
+		}
+		if clean == ".." {
+			clean = "_"
+		}
+		parts = append(parts, clean)
+	}
+	return strings.Join(parts, "/")
+}
+
 // URLIdentity 去掉 query / fragment，用来判断是不是同一个资源。
 // 地理空间数据云的 sid 每次都会变，比完整 URL 才能去重；磁力链接用 infohash（xt）去重。
 func URLIdentity(raw string) string {
@@ -335,8 +351,32 @@ func URLIdentity(raw string) string {
 
 // UniquePath：目标目录里已有同名文件时，变成 `name (1).ext`。
 func UniquePath(dir, filename string) (string, string) {
+	return UniquePathReserved(dir, filename, nil)
+}
+
+// PathReservationKey 是 UniquePathReserved 占位表使用的规范化目标路径键。
+func PathReservationKey(dir, filename string) string {
+	key := filepath.Clean(filepath.Join(dir, filename))
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+// UniquePathReserved 在 UniquePath 基础上额外避开 reserved 里的目标路径，
+// 并在选中后立即占位。批量添加网盘文件时成品还没落盘，只靠文件系统会让同批重名。
+func UniquePathReserved(dir, filename string, reserved map[string]bool) (string, string) {
+	available := func(name, dest string) bool {
+		if exists(dest) || exists(dest+".part") {
+			return false
+		}
+		return reserved == nil || !reserved[PathReservationKey(dir, name)]
+	}
 	dest := filepath.Join(dir, filename)
-	if !exists(dest) && !exists(dest+".part") {
+	if available(filename, dest) {
+		if reserved != nil {
+			reserved[PathReservationKey(dir, filename)] = true
+		}
 		return filename, dest
 	}
 	stem, ext := splitName(filename)
@@ -346,7 +386,10 @@ func UniquePath(dir, filename string) (string, string) {
 			candidate += "." + ext
 		}
 		p := filepath.Join(dir, candidate)
-		if !exists(p) && !exists(p+".part") {
+		if available(candidate, p) {
+			if reserved != nil {
+				reserved[PathReservationKey(dir, candidate)] = true
+			}
 			return candidate, p
 		}
 	}
