@@ -9,6 +9,7 @@ import (
 
 	"github.com/meimingqi222/quickget/internal/app"
 	"github.com/meimingqi222/quickget/internal/core"
+	_ "github.com/meimingqi222/quickget/internal/providers/all"
 )
 
 func main() {
@@ -55,6 +56,7 @@ func run(args []string) int {
 	defer guiLock.Close()
 	core.WritePID()
 	core.InitLog()
+	core.LoadDefaultExternalProviders()
 
 	if err := app.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

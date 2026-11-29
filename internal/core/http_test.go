@@ -255,7 +255,17 @@ func TestCancelStopsSlowDownloadPromptly(t *testing.T) {
 	}
 }
 
-func TestBaiduPCSURLsGetAndroidUAAndSmallParts(t *testing.T) {
+func TestDirectURLRuleAppliesCustomUAAndSmallParts(t *testing.T) {
+	const customUA = "CustomPanClient/1.0"
+	const customPart = 4 * 1024 * 1024
+	RegisterDirectURLRule("test-direct-rule", func(rawURL string) (string, uint64, bool) {
+		if strings.Contains(rawURL, "customcdn=1") {
+			return customUA, customPart, true
+		}
+		return "", 0, false
+	})
+	defer UnregisterDirectURLRule("test-direct-rule")
+
 	var ua atomic.Value
 	var maxSpan atomic.Int64
 	body := payload(9 * 1024 * 1024)
@@ -268,14 +278,14 @@ func TestBaiduPCSURLsGetAndroidUAAndSmallParts(t *testing.T) {
 		http.ServeContent(w, r, "x", time.Unix(0, 0), bytes.NewReader(body))
 	}))
 	defer srv.Close()
-	out := runHTTP(t, srv.URL+"/file/x?baidupcs=1", t.TempDir(), 4, 0)
+	out := runHTTP(t, srv.URL+"/file/x?customcdn=1", t.TempDir(), 4, 0)
 	if out.Kind != OutcomeCompleted {
 		t.Fatalf("outcome %+v", out)
 	}
-	if ua.Load() != BaiduPCSUA {
+	if ua.Load() != customUA {
 		t.Fatalf("ua %v", ua.Load())
 	}
-	if maxSpan.Load() > BaiduPCSPartSize {
+	if maxSpan.Load() > customPart {
 		t.Fatalf("range span %d exceeds 4MB", maxSpan.Load())
 	}
 }

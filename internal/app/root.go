@@ -435,11 +435,126 @@ func (r *Root) ingestNetdisk(nd core.NetdiskRequest, ua, cookies string) {
 	netdiskCookies := cookies
 	go func() {
 		account, _ := provider.CheckLogin(strings.TrimSpace(cookies), apiUA)
+		// 支持流式探测的网盘插件：先做 <1s 轻量顶层探测。
+		// - 顶层明确仅 1 个普通文件 -> 换链后建单条 HTTP 任务；
+		// - 顶层含文件夹或 >=2 个文件 -> 立刻建 1 条 ProtocolNetdisk 聚合任务，
+		//   由 DownloadNetdiskBatch 内部并发扫描 + 并发下载实现「边扫边下」秒级起跑！
+		if sp, ok := provider.(core.ShareStreamProvider); ok {
+			probed, err := sp.ProbeRoot(r.ctx, nd, strings.TrimSpace(cookies), apiUA)
+			if err != nil {
+				r.publish(func() {
+					r.applyNetdiskResult(provider, shareReferer, account, nil, err, ua, netdiskCookies)
+				})
+				return
+			}
+			if probed.IsSingleFile() {
+				files, rerr := sp.ResolveBatch(r.ctx, probed, probed.Files, apiUA)
+				r.publish(func() {
+					r.applyNetdiskResult(provider, shareReferer, account, files, rerr, ua, netdiskCookies)
+				})
+				return
+			}
+			r.publish(func() {
+				r.applyNetdiskBatchStreaming(provider, nd, probed, account, ua, netdiskCookies)
+			})
+			return
+		}
 		files, err := provider.Resolve(nd, strings.TrimSpace(cookies), apiUA)
 		r.publish(func() {
 			r.applyNetdiskResult(provider, shareReferer, account, files, err, ua, netdiskCookies)
 		})
 	}()
+}
+
+// applyNetdiskBatchStreaming 立刻创建 1 条 ProtocolNetdisk 聚合任务并启动，
+// 不等待完整目录扫描结束，实现「边扫边下」秒级起跑。
+func (r *Root) applyNetdiskBatchStreaming(
+	provider core.ShareProvider,
+	nd core.NetdiskRequest,
+	probed *core.ShareEnumResult,
+	account core.AccountInfo,
+	ua, netdiskCookies string,
+) {
+	name := provider.DisplayName()
+	if probed == nil {
+		r.status = core.Bilingual(func(l core.Language) string { return view.TrNetdiskFail(l, name, "分享里没有可下载的文件") })
+		return
+	}
+
+	// 若同分享链接已有聚合任务，更新凭证并重新排队，不重复建任务。
+	for i := range r.tasks {
+		t := &r.tasks[i]
+		if t.Protocol == core.ProtocolNetdisk && t.Netdisk != nil && t.Netdisk.ShareURL == nd.ShareURL && t.Netdisk.Dir == nd.Dir {
+			t.Cookies = netdiskCookies
+			if ua != "" {
+				t.UserAgent = ua
+			}
+			if nd.JSToken != "" {
+				t.Netdisk.JSToken = nd.JSToken
+			}
+			if nd.Sekey != nil && strings.TrimSpace(*nd.Sekey) != "" {
+				t.Netdisk.Sekey = strings.TrimSpace(*nd.Sekey)
+			}
+			if t.Status == core.StatusPaused || t.Status == core.StatusFailed || t.Status == core.StatusCancelled {
+				t.Status = core.StatusQueued
+				t.Error = ""
+				t.StartedAt = nil
+				t.FinishedAt = nil
+			}
+			r.status = core.Bilingual(func(l core.Language) string { return view.TrNetdiskAlready(l, name, max(t.Netdisk.TotalFiles, 1)) })
+			r.Persist()
+			r.PumpQueue()
+			if r.raiseWindow != nil {
+				r.raiseWindow()
+			}
+			return
+		}
+	}
+
+	taskID := uuid.NewString()
+	folderName, outDir := core.UniquePath(r.settings.SaveDir, probed.RootName)
+	manifestPath, _ := core.NetdiskManifestPath(taskID)
+	var sekey string
+	if nd.Sekey != nil {
+		sekey = strings.TrimSpace(*nd.Sekey)
+	}
+	task := core.Task{
+		ID:          taskID,
+		URL:         nd.ShareURL,
+		Filename:    folderName,
+		SaveDir:     r.settings.SaveDir,
+		Protocol:    core.ProtocolNetdisk,
+		Status:      core.StatusQueued,
+		Connections: r.settings.ConnectionsClamped(),
+		CreatedAt:   time.Now().Unix(),
+		Referer:     nd.ShareURL,
+		Cookies:     netdiskCookies,
+		UserAgent:   ua,
+		OutputDir:   outDir,
+		MaxPartSize: provider.MaxPartSize(),
+		Netdisk: &core.NetdiskTaskMeta{
+			Provider:     provider.ID(),
+			ShareURL:     nd.ShareURL,
+			Dir:          nd.Dir,
+			Sekey:        sekey,
+			JSToken:      nd.JSToken,
+			ManifestPath: manifestPath,
+			Scanning:     true,
+		},
+	}
+	r.tasks = slices.Insert(r.tasks, 0, task)
+	r.status = core.Bilingual(func(l core.Language) string {
+		if l == core.LanguageEn {
+			return fmt.Sprintf("%s: started folder \"%s\" (scanning while downloading…)", name, folderName)
+		}
+		return fmt.Sprintf("%s：已开始下载文件夹「%s」（边扫边下中…）", name, folderName)
+	})
+	_ = account
+	r.Persist()
+	r.PumpQueue()
+	if r.raiseWindow != nil {
+		r.raiseWindow()
+	}
 }
 
 func (r *Root) applyNetdiskResult(
@@ -461,17 +576,13 @@ func (r *Root) applyNetdiskResult(
 		return
 	}
 	count := len(files)
-	fileUA := provider.DownloadUA()
-	if fileUA == "" {
-		fileUA = ua
-	}
-	maxPart := provider.MaxPartSize()
 	var added, known int
 	for _, f := range files {
-		if unused, ok := r.adoptNetdiskFile(referer, f, fileUA, maxPart, netdiskCookies); ok {
+		dlOpts := core.ResolveDownloadOptions(provider, f, netdiskCookies, referer, ua)
+		if unused, ok := r.adoptNetdiskFile(referer, f, dlOpts, netdiskCookies); ok {
 			known++
 			if len(unused) > 0 {
-				r.scheduleOrphanTransferCleanup(unused, netdiskCookies)
+				r.scheduleOrphanTransferCleanup(provider.ID(), referer, unused, netdiskCookies)
 			}
 			continue
 		}
@@ -483,10 +594,11 @@ func (r *Root) applyNetdiskResult(
 		}
 		r.AddCapture(core.CaptureJob{
 			URL:            f.Dlink,
-			Referer:        referer,
-			UA:             fileUA,
+			Cookies:        dlOpts.Cookies,
+			Referer:        dlOpts.Referer,
+			UA:             dlOpts.UA,
 			Filename:       f.Filename,
-			MaxPartSize:    maxPart,
+			MaxPartSize:    dlOpts.MaxPartSize,
 			CleanupPaths:   cleanup,
 			CleanupCookies: cleanupCookies,
 		})
@@ -503,7 +615,7 @@ func (r *Root) applyNetdiskResult(
 	}
 }
 
-func (r *Root) adoptNetdiskFile(referer string, file core.ResolvedFile, ua string, maxPartSize uint64, cleanupCookies string) ([]string, bool) {
+func (r *Root) adoptNetdiskFile(referer string, file core.ResolvedFile, dlOpts core.HTTPDownloadOptions, cleanupCookies string) ([]string, bool) {
 	idx := -1
 	for i := range r.tasks {
 		if r.tasks[i].Referer == referer && r.tasks[i].Filename == file.Filename {
@@ -517,8 +629,9 @@ func (r *Root) adoptNetdiskFile(referer string, file core.ResolvedFile, ua strin
 	task := &r.tasks[idx]
 	requeue := func() {
 		task.URL = file.Dlink
-		task.UserAgent = ua
-		task.MaxPartSize = maxPartSize
+		task.UserAgent = dlOpts.UA
+		task.Cookies = dlOpts.Cookies
+		task.MaxPartSize = dlOpts.MaxPartSize
 		if file.TransferPath != "" {
 			task.CleanupPaths = []string{file.TransferPath}
 			task.CleanupCookies = cleanupCookies
@@ -558,11 +671,24 @@ func (r *Root) adoptNetdiskFile(referer string, file core.ResolvedFile, ua strin
 
 func (r *Root) scheduleTransferCleanup(id string, paths []string, cookies string) {
 	pathsCopy := append([]string(nil), paths...)
+	var providerID, shareURL string
+	for i := range r.tasks {
+		if r.tasks[i].ID == id {
+			shareURL = r.tasks[i].Referer
+			if r.tasks[i].Netdisk != nil {
+				providerID = r.tasks[i].Netdisk.Provider
+				if r.tasks[i].Netdisk.ShareURL != "" {
+					shareURL = r.tasks[i].Netdisk.ShareURL
+				}
+			}
+			break
+		}
+	}
 	go func() {
-		err := core.BaiduDeleteFiles(cookies, pathsCopy)
+		err := core.CleanupProviderTransfers(r.ctx, providerID, shareURL, cookies, pathsCopy)
 		r.publish(func() {
 			if err != nil {
-				core.Logf("百度转存临时文件尚未清理，将在下次启动重试：%v", err)
+				core.Logf("网盘转存临时文件尚未清理，将在下次启动重试：%v", err)
 				return
 			}
 			for i := range r.tasks {
@@ -585,11 +711,11 @@ func (r *Root) RetryPendingTransferCleanups() {
 	}
 }
 
-func (r *Root) scheduleOrphanTransferCleanup(paths []string, cookies string) {
+func (r *Root) scheduleOrphanTransferCleanup(providerID, shareURL string, paths []string, cookies string) {
 	pathsCopy := append([]string(nil), paths...)
 	go func() {
-		if err := core.BaiduDeleteFiles(cookies, pathsCopy); err != nil {
-			core.Logf("百度未使用的转存副本清理失败：%v", err)
+		if err := core.CleanupProviderTransfers(r.ctx, providerID, shareURL, cookies, pathsCopy); err != nil {
+			core.Logf("网盘未使用的转存副本清理失败：%v", err)
 		}
 	}()
 }
@@ -803,6 +929,12 @@ func (r *Root) applyOutcome(id string, outcome core.JobOutcome) {
 	if snap.OutputDir != "" {
 		t.OutputDir = snap.OutputDir
 	}
+	if t.Netdisk != nil && (snap.TotalFiles > 0 || t.Netdisk.Scanning) {
+		t.Netdisk.TotalFiles = snap.TotalFiles
+		t.Netdisk.CompletedFiles = snap.CompletedFiles
+		t.Netdisk.FailedFiles = snap.FailedFiles
+		t.Netdisk.Scanning = false
+	}
 	t.Peers = snap.Peers
 
 	var cleanupPaths []string
@@ -815,7 +947,7 @@ func (r *Root) applyOutcome(id string, outcome core.JobOutcome) {
 		now := time.Now().Unix()
 		t.FinishedAt = &now
 		t.Error = ""
-		if t.Protocol == core.ProtocolMagnet && outcome.Path != "" {
+		if (t.Protocol == core.ProtocolMagnet || t.Protocol == core.ProtocolNetdisk) && outcome.Path != "" {
 			t.OutputDir = outcome.Path
 		}
 		if outcome.Path != "" {
@@ -1065,8 +1197,15 @@ func (r *Root) RemoveTask(id string) {
 
 	if !waitForStop {
 		if removed != nil {
+			if removed.Netdisk != nil && removed.Netdisk.ManifestPath != "" {
+				core.RemoveNetdiskManifest(removed.Netdisk.ManifestPath)
+			}
 			if len(removed.CleanupPaths) > 0 && removed.CleanupCookies != "" {
-				r.scheduleOrphanTransferCleanup(removed.CleanupPaths, removed.CleanupCookies)
+				var pid string
+				if removed.Netdisk != nil {
+					pid = removed.Netdisk.Provider
+				}
+				r.scheduleOrphanTransferCleanup(pid, removed.Referer, removed.CleanupPaths, removed.CleanupCookies)
 			}
 			paths := LeftoverPathsForRemove(*removed, liveMeta)
 			go core.TrashPaths(paths)
@@ -1094,10 +1233,17 @@ func (r *Root) RemoveTask(id string) {
 			}
 		}
 		if removed != nil {
+			if removed.Netdisk != nil && removed.Netdisk.ManifestPath != "" {
+				core.RemoveNetdiskManifest(removed.Netdisk.ManifestPath)
+			}
 			core.TrashPaths(LeftoverPathsForRemove(*removed, liveMeta))
 			if len(removed.CleanupPaths) > 0 && removed.CleanupCookies != "" {
-				if err := core.BaiduDeleteFiles(removed.CleanupCookies, removed.CleanupPaths); err != nil {
-					core.Logf("删除任务后的百度转存清理失败：%v", err)
+				var pid string
+				if removed.Netdisk != nil {
+					pid = removed.Netdisk.Provider
+				}
+				if err := core.CleanupProviderTransfers(r.ctx, pid, removed.Referer, removed.CleanupCookies, removed.CleanupPaths); err != nil {
+					core.Logf("删除任务后的网盘转存清理失败：%v", err)
 				}
 			}
 		}
@@ -1121,8 +1267,15 @@ func (r *Root) ClearDone() {
 	var remaining []core.Task
 	for _, t := range r.tasks {
 		if t.Status == core.StatusCompleted {
+			if t.Netdisk != nil && t.Netdisk.ManifestPath != "" {
+				core.RemoveNetdiskManifest(t.Netdisk.ManifestPath)
+			}
 			if len(t.CleanupPaths) > 0 && t.CleanupCookies != "" {
-				r.scheduleOrphanTransferCleanup(t.CleanupPaths, t.CleanupCookies)
+				var pid string
+				if t.Netdisk != nil {
+					pid = t.Netdisk.Provider
+				}
+				r.scheduleOrphanTransferCleanup(pid, t.Referer, t.CleanupPaths, t.CleanupCookies)
 			}
 			delete(r.selectedTasks, t.ID)
 			if r.inspectorTask == t.ID {
@@ -1632,18 +1785,20 @@ func StatusAfterEnginePause(pauseStillWanted bool) core.TaskStatus {
 	return core.StatusQueued
 }
 
-// TransferDir 提取 QuickGet 自己创建的百度转存目录（形如 /QuickGet/.tmp/<随机目录>/<文件>）。
+// TransferDir 提取 QuickGet 自己创建的百度转存目录（形如 /QuickGet/tmp/<随机目录>/<文件> 或旧版 /QuickGet/.tmp/...）。
 func TransferDir(path string) (string, bool) {
-	const marker = "/QuickGet/.tmp/"
-	rest, ok := strings.CutPrefix(path, marker)
-	if !ok {
-		return "", false
+	for _, marker := range []string{"/QuickGet/tmp/", "/QuickGet/.tmp/"} {
+		rest, ok := strings.CutPrefix(path, marker)
+		if !ok {
+			continue
+		}
+		name, _, _ := strings.Cut(rest, "/")
+		if name == "" {
+			continue
+		}
+		return marker + name, true
 	}
-	name, _, _ := strings.Cut(rest, "/")
-	if name == "" {
-		return "", false
-	}
-	return marker + name, true
+	return "", false
 }
 
 func ClipboardURLsAreKnown(tasks []core.Task, urls []string) bool {

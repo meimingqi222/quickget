@@ -31,6 +31,11 @@ func NewHTTPClient(ua, proxy string) (*HTTPClient, error) {
 	return newHTTPClient(ua, proxy, true)
 }
 
+// NewHTTPClientNoRedirect 构造不自动跟随 3xx 重定向的客户端（供网盘插件捕获 302 Location 直链）。
+func NewHTTPClientNoRedirect(ua, proxy string) (*HTTPClient, error) {
+	return newHTTPClient(ua, proxy, false)
+}
+
 func newHTTPClient(ua, proxy string, followRedirects bool) (*HTTPClient, error) {
 	transport := &http.Transport{
 		Proxy: nil,
@@ -191,6 +196,9 @@ func attachAuth(h http.Header, referer, cookies string) http.Header {
 	}
 	return h
 }
+
+// ValidHeaderValue 校验 HTTP 请求头值不含非法控制字符。
+func ValidHeaderValue(v string) bool { return validHeaderValue(v) }
 
 func validHeaderValue(v string) bool {
 	for i := 0; i < len(v); i++ {

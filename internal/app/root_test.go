@@ -100,7 +100,11 @@ func TestClipboardSkipsKnownCompletedOrActiveURLs(t *testing.T) {
 }
 
 func TestTransferDirAndCleanupScoping(t *testing.T) {
-	dir, ok := TransferDir("/QuickGet/.tmp/abc123/a.zip")
+	dir, ok := TransferDir("/QuickGet/tmp/abc123/a.zip")
+	if !ok || dir != "/QuickGet/tmp/abc123" {
+		t.Fatalf("dir=%q ok=%v", dir, ok)
+	}
+	dir, ok = TransferDir("/QuickGet/.tmp/abc123/a.zip")
 	if !ok || dir != "/QuickGet/.tmp/abc123" {
 		t.Fatalf("dir=%q ok=%v", dir, ok)
 	}

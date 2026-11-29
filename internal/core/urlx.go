@@ -20,10 +20,11 @@ const (
 	ProtocolHLS
 	ProtocolMagnet
 	ProtocolUnknown
+	ProtocolNetdisk
 )
 
 // 与 Rust 版 tasks.json 的枚举名保持一致。
-var protocolNames = [...]string{"Http", "Ftp", "Hls", "Magnet", "Unknown"}
+var protocolNames = [...]string{"Http", "Ftp", "Hls", "Magnet", "Unknown", "Netdisk"}
 
 func (p Protocol) MarshalJSON() ([]byte, error) {
 	if int(p) >= len(protocolNames) {
@@ -56,6 +57,8 @@ func (p Protocol) Label() string {
 		return "HLS"
 	case ProtocolMagnet:
 		return "BT"
+	case ProtocolNetdisk:
+		return "PAN"
 	default:
 		return "?"
 	}
@@ -100,6 +103,9 @@ func NormalizeURL(raw string) (string, bool) {
 	}
 	return "", false
 }
+
+// BeforeQuery 截去 URL 中的查询串与片段。
+func BeforeQuery(s string) string { return beforeQuery(s) }
 
 func beforeQuery(s string) string {
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
@@ -378,6 +384,12 @@ func isFileExtension(ext string) bool {
 	}
 	return hasLetter
 }
+
+// PercentDecodeLossy 宽松解码 URL 百分号转义，非法转义原样保留，非法 UTF-8 替换成 U+FFFD。
+func PercentDecodeLossy(s string) string { return percentDecodeLossy(s) }
+
+// IsHex 判断字节是否为 ASCII 十六进制字符。
+func IsHex(c byte) bool { return isHex(c) }
 
 // percentDecodeLossy 与 Rust percent_decode_str(..).decode_utf8_lossy() 一致：
 // 非法转义原样保留，非法 UTF-8 替换成 U+FFFD。

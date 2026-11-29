@@ -111,10 +111,14 @@ type LiveMeta struct {
 }
 
 type LiveMetaSnapshot struct {
-	Filename  string
-	Files     []TaskFile
-	OutputDir string
-	Peers     BtPeers
+	Filename       string
+	Files          []TaskFile
+	OutputDir      string
+	Peers          BtPeers
+	TotalFiles     int
+	CompletedFiles int
+	FailedFiles    int
+	Scanning       bool
 }
 
 func NewLiveMeta() *LiveMeta { return &LiveMeta{} }
@@ -146,6 +150,15 @@ func (m *LiveMeta) SetOutputDir(dir string) {
 func (m *LiveMeta) SetPeers(peers BtPeers) {
 	m.mu.Lock()
 	m.snap.Peers = peers
+	m.mu.Unlock()
+}
+
+func (m *LiveMeta) SetBatchStats(total, completed, failed int, scanning bool) {
+	m.mu.Lock()
+	m.snap.TotalFiles = total
+	m.snap.CompletedFiles = completed
+	m.snap.FailedFiles = failed
+	m.snap.Scanning = scanning
 	m.mu.Unlock()
 }
 

@@ -1,8 +1,10 @@
-package core
+package baidu
 
 import (
 	"strings"
 	"testing"
+
+	"github.com/meimingqi222/quickget/internal/core"
 )
 
 const shareURL = "https://pan.baidu.com/s/1AbcDefGhiJklMnoPqrStu?pwd=xxxx"
@@ -20,7 +22,8 @@ func TestSurlParsingMatchesHAR(t *testing.T) {
 	cases := map[string][2]string{
 		shareURL: {"1AbcDefGhiJklMnoPqrStu", "AbcDefGhiJklMnoPqrStu"},
 		"https://pan.baidu.com/share/init?surl=AbcDefGhiJklMnoPqrStu": {"1AbcDefGhiJklMnoPqrStu", "AbcDefGhiJklMnoPqrStu"},
-		"https://pan.baidu.com/s/1S_iAIOiM2qx2jD5XIQ2dug":             {"1S_iAIOiM2qx2jD5XIQ2dug", "S_iAIOiM2qx2jD5XIQ2dug"},
+		"https://pan.baidu.com/s/1Sample_ShareId12345678":             {"1Sample_ShareId12345678", "Sample_ShareId12345678"},
+		"https://pan.baidu.com/s/5Sample-Share_Id1234567":             {"5Sample-Share_Id1234567", "Sample-Share_Id1234567"},
 	}
 	for in, want := range cases {
 		id, short, err := ParseBaiduSurls(in)
@@ -43,14 +46,17 @@ func TestBDCLNDDecodeMatchesSekeyInHAR(t *testing.T) {
 }
 
 func TestSelectCookiesKeepsLoginAndShareTokens(t *testing.T) {
-	kept := SelectBaiduCookies("BAIDUID=x; __bid_n=drop; BDUSS=secret; BDCLND=k%3D; Hm_lpvt_x=1; STOKEN=t")
-	for _, want := range []string{"BDUSS=secret", "BDCLND=k%3D", "STOKEN=t", "BAIDUID=x"} {
+	kept := SelectBaiduCookies("BAIDUID=x; __bid_n=drop; BDUSS=secret; BDCLND=k%3D; Hm_lpvt_x=1; STOKEN=t; pcsett=p1")
+	for _, want := range []string{"BDUSS=secret", "BDCLND=k%3D", "STOKEN=t", "BAIDUID=x", "pcsett=p1"} {
 		if !strings.Contains(kept, want) {
 			t.Errorf("missing %s in %s", want, kept)
 		}
 	}
 	if strings.Contains(kept, "__bid_n") || strings.Contains(kept, "Hm_lpvt") {
 		t.Errorf("kept tracking cookies: %s", kept)
+	}
+	if !BaiduCredentialURL("https://d.pcs.baidu.com/file/a") || BaiduCredentialURL("https://evilbaidu.com/file/a") || BaiduCredentialURL("https://baidu.com.evil.example/a") {
+		t.Fatal("baidu credential host boundary mismatch")
 	}
 }
 
@@ -68,11 +74,11 @@ func TestParsesShareListLikeHAR(t *testing.T) {
 	info, err := ParseShareList(mustJSON(t, `{"errno":0,"title":"/DemoApp/test.zip",
 		"list":[{"category":"6","fs_id":"123456789012345","isdir":"0","path":"/a/b.zip","server_filename":"test.zip","size":"147690113"},
 		        {"fs_id":"999","isdir":"1","server_filename":"目录","size":"0"}],
-		"share_id":10000000001,"uk":1000000001}`))
+		"share_id":10000000001,"uk":1000000001,"cur_total":205}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.ShareID != "10000000001" || info.UK != "1000000001" || info.Title != "DemoApp/test.zip" || len(info.Files) != 2 {
+	if info.ShareID != "10000000001" || info.UK != "1000000001" || info.Title != "DemoApp/test.zip" || len(info.Files) != 2 || info.CurTotal != 205 {
 		t.Fatalf("got %+v", info)
 	}
 	if info.Files[0].IsDir || info.Files[0].Size != 147_690_113 || !info.Files[1].IsDir {
@@ -214,16 +220,16 @@ func TestRecognizesShareURLsOnly(t *testing.T) {
 
 func TestMembershipMapping(t *testing.T) {
 	svip := ParseMembership(mustJSON(t, `{"error_code":0,"current_product":{"cluster":"vip","detail_cluster":"svip","product_type":"vip2_1y_auto"},"level_info":{"current_level":6}}`))
-	if svip != (AccountInfo{true, SpeedFull, "SVIP"}) {
+	if svip != (core.AccountInfo{LoggedIn: true, Speed: core.SpeedFull, Label: "SVIP"}) {
 		t.Fatalf("got %+v", svip)
 	}
-	if guest := ParseMembership(mustJSON(t, `{"error_code":31045,"error_msg":"user not found"}`)); guest != (AccountInfo{false, SpeedThrottled, ""}) {
+	if guest := ParseMembership(mustJSON(t, `{"error_code":31045,"error_msg":"user not found"}`)); guest != (core.AccountInfo{LoggedIn: false, Speed: core.SpeedThrottled, Label: ""}) {
 		t.Fatalf("got %+v", guest)
 	}
-	if free := ParseMembership(mustJSON(t, `{"error_code":0,"current_product":null}`)); free.Speed != SpeedThrottled {
+	if free := ParseMembership(mustJSON(t, `{"error_code":0,"current_product":null}`)); free.Speed != core.SpeedThrottled {
 		t.Fatalf("got %+v", free)
 	}
-	if vip := ParseMembership(mustJSON(t, `{"error_code":0,"current_product":{"detail_cluster":"vip"}}`)); vip != (AccountInfo{true, SpeedBoosted, "会员"}) {
+	if vip := ParseMembership(mustJSON(t, `{"error_code":0,"current_product":{"detail_cluster":"vip"}}`)); vip != (core.AccountInfo{LoggedIn: true, Speed: core.SpeedBoosted, Label: "会员"}) {
 		t.Fatalf("got %+v", vip)
 	}
 }
@@ -232,36 +238,36 @@ func TestBDUSSDetectionShortCircuitsGuestCheck(t *testing.T) {
 	if !HasBDUSS("BAIDUID=x; BDUSS=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; STOKEN=y") || HasBDUSS("BAIDUID=x; STOKEN=y") || HasBDUSS("BDUSS=short") {
 		t.Fatal("BDUSS detection wrong")
 	}
-	if acct, err := BaiduCheckLogin("BAIDUID=x", "ua"); err != nil || acct != (AccountInfo{false, SpeedThrottled, ""}) {
+	if acct, err := BaiduCheckLogin("BAIDUID=x", "ua"); err != nil || acct != (core.AccountInfo{LoggedIn: false, Speed: core.SpeedThrottled, Label: ""}) {
 		t.Fatalf("got %+v %v", acct, err)
 	}
 }
 
 func TestResolveRejectsNonShareURLsBeforeNetwork(t *testing.T) {
-	_, err := Baidu{}.Resolve(NetdiskRequest{ShareURL: "https://example.com/file.zip"}, "", "ua")
+	_, err := Baidu{}.Resolve(core.NetdiskRequest{ShareURL: "https://example.com/file.zip"}, "", "ua")
 	if err == nil || !strings.Contains(err.Error(), "不是百度网盘分享链接") {
 		t.Fatalf("got %v", err)
 	}
 }
 
 func TestProviderRegistry(t *testing.T) {
-	p, ok := FindProvider("", "https://pan.baidu.com/s/1AbcDefGhiJklMnoPqrStu")
+	p, ok := core.FindProvider("", "https://pan.baidu.com/s/1AbcDefGhiJklMnoPqrStu")
 	if !ok || p.ID() != "baidu" || p.DisplayName() != "百度网盘" || p.DownloadUA() != BaiduPCSUA {
 		t.Fatal("baidu not routed by url")
 	}
-	if _, ok := FindProvider("baidu", "https://whatever.example/x"); !ok {
+	if _, ok := core.FindProvider("baidu", "https://whatever.example/x"); !ok {
 		t.Fatal("explicit id not honoured")
 	}
-	if _, ok := FindProvider("", "https://example.com/file.zip"); ok {
+	if _, ok := core.FindProvider("", "https://example.com/file.zip"); ok {
 		t.Fatal("plain url claimed")
 	}
-	if _, ok := FindProvider("quark", "https://pan.baidu.com/s/abc"); ok {
+	if _, ok := core.FindProvider("quark", "https://pan.baidu.com/s/abc"); ok {
 		t.Fatal("unknown id claimed")
 	}
 }
 
 func TestNetdiskRequestJSONIsRustCompatible(t *testing.T) {
-	b, _ := NetdiskRequest{ShareURL: "https://pan.baidu.com/s/abc"}.MarshalJSON()
+	b, _ := core.NetdiskRequest{ShareURL: "https://pan.baidu.com/s/abc"}.MarshalJSON()
 	if string(b) != `{"share_url":"https://pan.baidu.com/s/abc","fids":[],"sekey":null}` {
 		t.Fatalf("got %s", b)
 	}

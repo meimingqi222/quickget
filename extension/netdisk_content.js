@@ -71,7 +71,7 @@
     }
 
     btn.addEventListener("click", () => {
-      const shareUrl = location.origin + location.pathname + location.search;
+      const shareUrl = location.origin + location.pathname + location.search + location.hash;
       btn.textContent = "发送中…";
       btn.style.pointerEvents = "none";
       let settled = false;

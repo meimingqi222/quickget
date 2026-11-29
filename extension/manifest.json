@@ -25,7 +25,11 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://pan.baidu.com/s/*", "https://pan.baidu.com/share/*"],
+      "matches": [
+        "https://pan.baidu.com/s/*",
+        "https://pan.baidu.com/share/*",
+        "https://pan.quark.cn/s/*"
+      ],
       "js": ["netdisk_content.js"],
       "run_at": "document_idle"
     }

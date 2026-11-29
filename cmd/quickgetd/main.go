@@ -10,6 +10,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+
+	"github.com/meimingqi222/quickget/internal/core"
+	_ "github.com/meimingqi222/quickget/internal/providers/all"
 )
 
 func main() {
@@ -55,6 +58,9 @@ func run() error {
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		return fmt.Errorf("无法绑定 quickgetd 监听地址：%v", err)
+	}
+	if n := core.LoadDefaultExternalProviders(); n > 0 {
+		fmt.Fprintf(os.Stderr, "quickgetd 已加载 %d 个外部网盘插件\n", n)
 	}
 	fmt.Fprintf(os.Stderr, "quickgetd 正在监听 http://%s\n", listen)
 	return http.Serve(ln, newServer(token, root).routes())

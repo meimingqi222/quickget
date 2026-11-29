@@ -133,6 +133,15 @@ func (m *RuntimeMap) SyncInto(tasks []core.Task) bool {
 			t.OutputDir = snap.OutputDir
 			dirty = true
 		}
+		if t.Netdisk != nil && (snap.TotalFiles > 0 || snap.Scanning != t.Netdisk.Scanning) {
+			if t.Netdisk.TotalFiles != snap.TotalFiles || t.Netdisk.CompletedFiles != snap.CompletedFiles || t.Netdisk.FailedFiles != snap.FailedFiles || t.Netdisk.Scanning != snap.Scanning {
+				t.Netdisk.TotalFiles = snap.TotalFiles
+				t.Netdisk.CompletedFiles = snap.CompletedFiles
+				t.Netdisk.FailedFiles = snap.FailedFiles
+				t.Netdisk.Scanning = snap.Scanning
+				dirty = true
+			}
+		}
 		t.Peers = snap.Peers
 	}
 	return dirty

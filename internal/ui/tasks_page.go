@@ -248,9 +248,25 @@ func (s *Shell) renderTaskRow(c *ui.Context, t core.Task, a ShellActions) {
 		})
 
 		ui.Box(c).FillWidth().Padding(0, 0, 0, 24).Children(func() {
+			fileProgress := ""
+			if t.Netdisk != nil {
+				switch {
+				case t.Netdisk.Scanning && t.Netdisk.TotalFiles == 0:
+					fileProgress = " · " + pick(lang, "正在扫描目录…", "Scanning folders…")
+				case t.Netdisk.Scanning:
+					fileProgress = fmt.Sprintf(" · %d/%d+ %s (%s)", t.Netdisk.CompletedFiles, t.Netdisk.TotalFiles, pick(lang, "文件", "files"), pick(lang, "扫描中", "scanning"))
+				case t.Netdisk.TotalFiles > 0 && t.Netdisk.FailedFiles > 0:
+					fileProgress = fmt.Sprintf(" · %d/%d %s (%d %s)", t.Netdisk.CompletedFiles, t.Netdisk.TotalFiles, pick(lang, "文件", "files"), t.Netdisk.FailedFiles, pick(lang, "失败", "failed"))
+				case t.Netdisk.TotalFiles > 0:
+					fileProgress = fmt.Sprintf(" · %d/%d %s", t.Netdisk.CompletedFiles, t.Netdisk.TotalFiles, pick(lang, "文件", "files"))
+				}
+			}
 			switch t.Status {
 			case core.StatusCompleted:
 				parts := []string{sizeText}
+				if t.Netdisk != nil && t.Netdisk.TotalFiles > 0 {
+					parts = append(parts, TrDetailFiles(lang, t.Netdisk.TotalFiles))
+				}
 				if elapsed, ok := t.ElapsedSecs(); ok {
 					parts = append(parts, fmt.Sprintf("%s %s", TrDetailDuration(lang), core.FmtDuration(elapsed)))
 				}
@@ -276,21 +292,21 @@ func (s *Shell) renderTaskRow(c *ui.Context, t core.Task, a ShellActions) {
 				if t.Size > t.Downloaded && speed > 0 {
 					eta = fmt.Sprintf(" · %s %s", TrDetailDuration(lang), core.FmtEta(t.Size-t.Downloaded, speed))
 				}
-				ui.Text(c, fmt.Sprintf("%s · %s%s", prog, speedStr, eta)).FontSize(12).TextColor(mutedColor)
+				ui.Text(c, fmt.Sprintf("%s%s · %s%s", prog, fileProgress, speedStr, eta)).FontSize(12).TextColor(mutedColor)
 			case core.StatusPaused:
 				prog := core.FmtSize(t.Downloaded)
 				if t.Size > 0 {
 					prog = fmt.Sprintf("%s / %s (%.0f%%)", core.FmtSize(t.Downloaded), core.FmtSize(t.Size), frac*100)
 				}
-				ui.Text(c, prog).FontSize(12).TextColor(mutedColor)
+				ui.Text(c, prog+fileProgress).FontSize(12).TextColor(mutedColor)
 			case core.StatusFailed, core.StatusCancelled:
 				errText := t.Error
 				if errText == "" {
 					errText = "下载失败"
 				}
-				ui.Text(c, fmt.Sprintf("%s · %s", sizeText, errText)).FontSize(12).TextColor(errorColor)
+				ui.Text(c, fmt.Sprintf("%s%s · %s", sizeText, fileProgress, errText)).FontSize(12).TextColor(errorColor)
 			case core.StatusQueued:
-				ui.Text(c, fmt.Sprintf("%s · %s", sizeText, TrStatusLabel(lang, core.StatusQueued))).FontSize(12).TextColor(mutedColor)
+				ui.Text(c, fmt.Sprintf("%s%s · %s", sizeText, fileProgress, TrStatusLabel(lang, core.StatusQueued))).FontSize(12).TextColor(mutedColor)
 			}
 		})
 
@@ -330,7 +346,7 @@ func (s *Shell) renderTaskInspector(c *ui.Context, t core.Task, a ShellActions) 
 	if !waitingBT {
 		files = t.DisplayFiles()
 	}
-	isMultiFile := len(files) > 1 || t.Protocol == core.ProtocolMagnet
+	isMultiFile := len(files) > 1 || t.Protocol == core.ProtocolMagnet || t.Protocol == core.ProtocolNetdisk
 
 	// X 平移进出：整板从右缘外侧滑入/滑出。Sibling 的 Scroll 另挂 Size 过渡，
 	// 让列表宽度跟它一起收放，不在第一帧跳变。
@@ -452,10 +468,23 @@ func (s *Shell) renderTaskInspector(c *ui.Context, t core.Task, a ShellActions) 
 				if waitingBT {
 					ui.Text(c, TrDetailWaiting(lang)).FontSize(12).TextColor(mutedColor)
 				} else if isMultiFile {
-					ui.Text(c, TrDetailFiles(lang, len(files))).FontSize(12).FontWeight(600).TextColor(mutedColor)
-					ui.Scroll(c.Key("inspector-files-" + id)).FillWidth().MaxHeight(160).TrackScroll(&s.FilesScroll).Children(func() {
+					totalFilesCount := len(files)
+					if t.Netdisk != nil && t.Netdisk.TotalFiles > totalFilesCount {
+						totalFilesCount = t.Netdisk.TotalFiles
+					}
+					filesTitle := TrDetailFiles(lang, totalFilesCount)
+					if t.Netdisk != nil && t.Netdisk.TotalFiles > 0 {
+						filesTitle = fmt.Sprintf("%s (%s %d/%d)", filesTitle, pick(lang, "已完成", "done"), t.Netdisk.CompletedFiles, t.Netdisk.TotalFiles)
+					}
+					ui.Text(c, filesTitle).FontSize(12).FontWeight(600).TextColor(mutedColor)
+					const maxVisibleFiles = 100
+					shown := files
+					if len(shown) > maxVisibleFiles {
+						shown = shown[:maxVisibleFiles]
+					}
+					ui.Scroll(c.Key("inspector-files-" + id)).FillWidth().MaxHeight(180).TrackScroll(&s.FilesScroll).Children(func() {
 						ui.Column(c).FillWidth().Gap(2).Children(func() {
-							for i, f := range files {
+							for i, f := range shown {
 								filePath := f.Path
 								sizeTxt := ""
 								if f.Size > 0 {
@@ -474,6 +503,12 @@ func (s *Shell) renderTaskInspector(c *ui.Context, t core.Task, a ShellActions) 
 								if fBtn.Clicked() && a.RevealTaskFile != nil {
 									a.RevealTaskFile(id, filePath)
 								}
+							}
+							if totalFilesCount > len(shown) {
+								ui.Text(c, pick(lang,
+									fmt.Sprintf("已展示前 %d 项（共 %d 个文件），点击「定位」查看完整目录", len(shown), totalFilesCount),
+									fmt.Sprintf("Showing first %d of %d files — click Reveal for full folder", len(shown), totalFilesCount),
+								)).FontSize(11).TextColor(mutedColor).Padding(4, 8)
 							}
 						})
 					})

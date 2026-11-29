@@ -46,20 +46,21 @@ document.getElementById("open").addEventListener("click", () => {
 });
 
 // 复制百度网盘 Cookie 到剪贴板，供 baidu-share admin 页面粘贴。
-// 只保留 quickgetd 解析实际需要的 3 个核心字段（经实测验证）：
+// 只保留 quickgetd 解析/下载实际需要的核心字段：
 //   BDUSS  - 登录态核心凭证，转存/PCS download 必需
 //   BAIDUID - logid 来源（分享页 boot 脚本用它生成 logid 参数）
 //   STOKEN  - 安全令牌，tplconfig 需要它验证会话（缺了会被重定向到登录页）
+//   pcsett  - pcs/dlink 下载侧会话凭证（部分链接缺少它会被 403）
 // BDCLND 不需要预先提供：带提取码的分享 verify 时会自动 Set-Cookie 生成。
 // 其余 20+ 个字段（Hm_lvt_*、H_PS_PSSID、ab_sr、PANPSC 等）是统计/追踪 cookie，与下载无关。
 // 需要 manifest 里的 cookies 权限 + host_permissions。
-const BAIDU_COOKIE_KEEP = new Set(["BDUSS", "BAIDUID", "STOKEN"]);
+const BAIDU_COOKIE_KEEP = new Set(["BDUSS", "BAIDUID", "STOKEN", "pcsett"]);
 
 document.getElementById("copy-baidu-cookie").addEventListener("click", async () => {
   statusEl.className = "";
   statusEl.textContent = "正在读取 Cookie…";
   try {
-    const list = await chrome.cookies.getAll({ url: "https://pan.baidu.com/" });
+    const list = await chrome.cookies.getAll({ domain: "baidu.com" });
     if (!list || !list.length) {
       statusEl.className = "err";
       statusEl.textContent = "未找到百度网盘 Cookie，请先在浏览器登录 pan.baidu.com";

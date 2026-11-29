@@ -1,0 +1,118 @@
+package baidu
+
+import (
+	"testing"
+
+	"github.com/meimingqi222/quickget/internal/core"
+)
+
+func TestExtractBaiduHashDir(t *testing.T) {
+	cases := map[string]string{
+		"https://pan.baidu.com/s/1AbcDefGhiJklMnoPqrStu?pwd=xxxx#list/path=%2F&vmode=list":                                                                            "",
+		"https://pan.baidu.com/s/1AbcDefGhiJklMnoPqrStu?pwd=xxxx#list/path=%2F%E7%A4%BA%E4%BE%8B%E8%B5%84%E6%96%99%2F%E9%A1%B9%E7%9B%AE%E6%96%87%E6%A1%A3&vmode=list": "/示例资料/项目文档",
+		"https://pan.baidu.com/s/1AbcDefGhiJklMnoPqrStu?pwd=xxxx":                                                                                                     "",
+	}
+	for in, want := range cases {
+		if got := ExtractBaiduHashDir(in); got != want {
+			t.Errorf("ExtractBaiduHashDir(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestNormalizeShareRelPathsSingleFolder(t *testing.T) {
+	items := []core.ShareEnumItem{
+		{FsID: "1", Name: "guide.pdf", ServerPath: "/示例资料/项目文档/guide.pdf", Size: 100},
+		{FsID: "2", Name: "manual.pdf", ServerPath: "/示例资料/项目文档/源码示例/manual.pdf", Size: 200},
+		{FsID: "3", Name: "第二版.zip", ServerPath: "/示例资料/项目文档/源码示例/第二版.zip", Size: 300},
+	}
+	root, got := NormalizeShareRelPaths(items, "/示例资料/项目文档")
+	if root != "项目文档" {
+		t.Fatalf("root = %q, want 项目文档", root)
+	}
+	wantRel := []string{"guide.pdf", "源码示例/manual.pdf", "源码示例/第二版.zip"}
+	for i, w := range wantRel {
+		if got[i].RelPath != w {
+			t.Errorf("item[%d].RelPath = %q, want %q", i, got[i].RelPath, w)
+		}
+	}
+}
+
+func TestNormalizeShareRelPathsSanitizeAndDedupe(t *testing.T) {
+	items := []core.ShareEnumItem{
+		{FsID: "1", Name: "a:b.txt", ServerPath: "/root/sub/a:b.txt", Size: 10},
+		{FsID: "2", Name: "a?b.txt", ServerPath: "/root/sub/a?b.txt", Size: 20},
+		{FsID: "3", Name: "A_B.TXT", ServerPath: "/root/sub/A_B.TXT", Size: 30},
+		{FsID: "4", Name: "evil.txt", ServerPath: "/root/../sub/evil.txt", Size: 40},
+	}
+	root, got := NormalizeShareRelPaths(items, "root")
+	if root == "" {
+		t.Fatal("empty root")
+	}
+	seen := map[string]bool{}
+	for i, it := range got {
+		if _, ok := core.SafeRelative(it.RelPath); !ok {
+			t.Fatalf("item[%d] unsafe relPath: %q", i, it.RelPath)
+		}
+		if seen[it.RelPath] {
+			t.Fatalf("duplicate relPath: %q", it.RelPath)
+		}
+		seen[it.RelPath] = true
+	}
+	if got[0].RelPath == got[1].RelPath {
+		t.Fatalf("sanitized collision not deduped: %q", got[0].RelPath)
+	}
+}
+
+func TestBaiduParseRawItemsPreservesDirContext(t *testing.T) {
+	raw := `{"errno":0,"list":[` +
+		`{"fs_id":1000000000000001,"isdir":1,"isenum":1,"path":"/示例资料/项目文档","server_filename":"项目文档","size":0,"context":"uk=1&primaryid=2&fid_list=[1000000000000001]&islist=1&token=abc","dlink":"&clienttype=0"},` +
+		`{"fs_id":1000000000000002,"isdir":0,"isenum":0,"path":"/示例资料/项目文档/a.pdf","server_filename":"a.pdf","size":1048576,"md5":"01234567","dlink":"https://d.pcs.baidu.com/file/01234567?rt=sh"}]}`
+	items, err := BaiduParseRawResponse(raw)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("got %+v %v", items, err)
+	}
+	if !items[0].IsDir || !items[0].IsEnum || items[0].Context == "" || items[0].Path != "/示例资料/项目文档" {
+		t.Fatalf("dir item mismatch: %+v", items[0])
+	}
+	if items[1].IsDir || items[1].FsID != "1000000000000002" || items[1].MD5 != "01234567" {
+		t.Fatalf("file item mismatch: %+v", items[1])
+	}
+	resolved, err := BaiduRawItemsToResolved(items)
+	if err != nil || len(resolved) != 1 || resolved[0].FsID != "1000000000000002" || resolved[0].Filename != "a.pdf" {
+		t.Fatalf("resolved mismatch: %+v %v", resolved, err)
+	}
+}
+
+func TestDeriveRootAndStreamNormalize(t *testing.T) {
+	prefix, root := deriveShareRootAndPrefix("", "/示例资料/项目文档", []ShareFile{
+		{FsID: "1", Name: "项目文档", Path: "/示例资料/项目文档", IsDir: true},
+	})
+	if prefix != "/示例资料/项目文档" || root != "项目文档" {
+		t.Fatalf("got prefix=%q root=%q", prefix, root)
+	}
+	used := map[string]int{}
+	a := normalizeStreamItem(core.ShareEnumItem{FsID: "10", Name: "a.pdf", ServerPath: "/示例资料/项目文档/a.pdf"}, prefix, used)
+	b := normalizeStreamItem(core.ShareEnumItem{FsID: "11", Name: "b.zip", ServerPath: "/示例资料/项目文档/子目录/b.zip"}, prefix, used)
+	c := normalizeStreamItem(core.ShareEnumItem{FsID: "12", Name: "A.PDF", ServerPath: "/示例资料/项目文档/A.PDF"}, prefix, used)
+	if a.RelPath != "a.pdf" || b.RelPath != "子目录/b.zip" || c.RelPath != "A (2).PDF" {
+		t.Fatalf("got %q %q %q", a.RelPath, b.RelPath, c.RelPath)
+	}
+}
+
+func TestCleanOrphanTransferDirs(t *testing.T) {
+	got := CleanOrphanTransferDirs([]string{
+		"/QuickGet/tmp/abcd1234/a.pdf",
+		"/QuickGet/tmp/abcd1234/b.zip",
+		"/QuickGet/tmp/ef567890/c.pdf",
+	})
+	if len(got) != 2 || got[0] != "/QuickGet/tmp/abcd1234" || got[1] != "/QuickGet/tmp/ef567890" {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestBaiduDirectURLRuleRegistered(t *testing.T) {
+	ua, part, ok := core.MatchDirectURLRule("https://d.pcs.baidu.com/file/demo?bkt=1")
+	if !ok || ua != BaiduPCSUA || part != BaiduPCSPartSize {
+		t.Fatalf("MatchDirectURLRule mismatch: ok=%v ua=%q part=%d", ok, ua, part)
+	}
+}

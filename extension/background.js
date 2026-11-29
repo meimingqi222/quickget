@@ -181,15 +181,29 @@ async function sendJob(partial, tab, cookieUrl, notify) {  const url = partial.u
   return result;
 }
 
-// 网盘分享页入口：只传分享链接，直链解析由 QuickGet 主程序的 providers 插件完成。
+// 网盘分享页入口：只传分享链接，直链解析由 QuickGet 主程序的内置或外部插件完成。
 // Cookie 在这里附上（登录态、提取码凭证），但只用于网盘域内的解析 API。
-// 新增支持一家网盘：往 NETDISK_HOSTS 加主机名 + manifest 的 content_scripts。
-const NETDISK_HOSTS = ["pan.baidu.com"];
+// 新增支持一家网盘：往 NETDISK_SITES 加一条记录 + manifest.json 的 content_scripts.matches 即可。
+const NETDISK_SITES = [
+  { id: "baidu", hosts: ["pan.baidu.com"], cookieDomain: "baidu.com" },
+  { id: "quark", hosts: ["pan.quark.cn"], cookieDomain: "quark.cn" }
+];
+
+function findNetdiskSite(url) {
+  try {
+    const hostname = new URL(url).hostname.toLowerCase();
+    return NETDISK_SITES.find((s) =>
+      s.hosts.includes(hostname) || (s.cookieDomain && (hostname === s.cookieDomain || hostname.endsWith("." + s.cookieDomain)))
+    ) || null;
+  } catch (_) {
+    return null;
+  }
+}
 
 function isNetdiskShareUrl(url) {
   try {
-    const u = new URL(url);
-    return NETDISK_HOSTS.includes(u.hostname);
+    const hostname = new URL(url).hostname.toLowerCase();
+    return NETDISK_SITES.some((s) => s.hosts.includes(hostname));
   } catch (_) {
     return false;
   }
@@ -291,7 +305,8 @@ function nativeSendViaHost(payload) {
 
 async function cookieHeader(url) {
   try {
-    const list = await chrome.cookies.getAll({ url });
+    const site = findNetdiskSite(url);
+    const list = await chrome.cookies.getAll(site && site.cookieDomain ? { domain: site.cookieDomain } : { url });
     if (!list || !list.length) return "";
     return list.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch (_) {

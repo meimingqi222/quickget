@@ -90,8 +90,24 @@ type Task struct {
 	CleanupPaths []string `json:"cleanup_paths,omitempty"`
 	// CleanupCookies 是清理转存文件用的网盘 Cookie。
 	CleanupCookies string `json:"cleanup_cookies,omitempty"`
+	// Netdisk 是多文件/文件夹网盘聚合任务的元数据（ProtocolNetdisk 时有效）。
+	Netdisk *NetdiskTaskMeta `json:"netdisk,omitempty"`
 	// Peers 是当前 Peer 快照，只给界面看，不写任务文件。
 	Peers BtPeers `json:"-"`
+}
+
+// NetdiskTaskMeta 记录聚合网盘任务的分享来源、Manifest 侧车路径与汇总计数。
+type NetdiskTaskMeta struct {
+	Provider       string `json:"provider"`
+	ShareURL       string `json:"share_url"`
+	Dir            string `json:"dir,omitempty"`
+	Sekey          string `json:"sekey,omitempty"`
+	JSToken        string `json:"js_token,omitempty"`
+	ManifestPath   string `json:"manifest_path,omitempty"`
+	TotalFiles     int    `json:"total_files,omitempty"`
+	CompletedFiles int    `json:"completed_files,omitempty"`
+	FailedFiles    int    `json:"failed_files,omitempty"`
+	Scanning       bool   `json:"-"`
 }
 
 // BtPeers 是 BT 节点汇总。Tracker / DHT / 入站都算进这里。
@@ -126,7 +142,7 @@ func NewTask(protocol Protocol, url, filename, saveDir string, connections uint3
 }
 
 func (t *Task) DestPath() string {
-	if t.Protocol == ProtocolMagnet && t.OutputDir != "" {
+	if (t.Protocol == ProtocolMagnet || t.Protocol == ProtocolNetdisk) && t.OutputDir != "" {
 		return t.OutputDir
 	}
 	return filepath.Join(t.SaveDir, t.Filename)
@@ -156,7 +172,7 @@ func (t *Task) LeftoverPaths() []string {
 	if t.OutputDir != "" {
 		push(t.OutputDir)
 	}
-	if t.Protocol == ProtocolMagnet {
+	if t.Protocol == ProtocolMagnet || t.Protocol == ProtocolNetdisk {
 		return out
 	}
 	push(filepath.Join(t.SaveDir, t.Filename))
@@ -238,13 +254,15 @@ func (t *Task) FileDiskPath(file TaskFile) string {
 		return t.DestPath()
 	}
 	switch {
-	case t.Protocol == ProtocolMagnet:
+	case t.Protocol == ProtocolMagnet || t.Protocol == ProtocolNetdisk:
 		nested := filepath.Join(t.DestPath(), rel)
 		if exists(nested) {
 			return nested
 		}
-		if flat := filepath.Join(t.SaveDir, rel); exists(flat) {
-			return flat
+		if t.Protocol == ProtocolMagnet {
+			if flat := filepath.Join(t.SaveDir, rel); exists(flat) {
+				return flat
+			}
 		}
 		return nested
 	case len(t.Files) <= 1:
@@ -321,6 +339,11 @@ func AdoptExistingTask(tasks []Task, url, cookies, referer, ua string) (AdoptRes
 	default:
 		return AdoptResult{AdoptActive, t.Filename}, true
 	}
+}
+
+// SafeRelative 校验相对路径：拒绝绝对路径和 ..，避免逃逸到保存目录之外。
+func SafeRelative(p string) (string, bool) {
+	return safeRelative(p)
 }
 
 // safeRelative 校验种子相对路径：拒绝绝对路径和 ..，避免删到保存目录外面。
