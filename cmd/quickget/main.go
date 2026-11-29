@@ -5,9 +5,9 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
-	"strconv"
 
 	"github.com/meimingqi222/quickget/internal/app"
+	"github.com/meimingqi222/quickget/internal/cli"
 	"github.com/meimingqi222/quickget/internal/core"
 	_ "github.com/meimingqi222/quickget/internal/providers/all"
 )
@@ -66,98 +66,8 @@ func run(args []string) int {
 }
 
 func cliMain(args []string) int {
-	dir := core.DefaultDownloadDir()
-	connections := uint32(16)
-	var limitKiB uint64
-	var proxy string
-	var urls []string
-
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--dir", "-d":
-			if i+1 < len(args) {
-				dir = args[i+1]
-				i++
-				continue
-			}
-		case "--connections", "-c":
-			if i+1 < len(args) {
-				if n, err := strconv.ParseUint(args[i+1], 10, 32); err == nil {
-					connections = uint32(n)
-					i++
-					continue
-				}
-			}
-		case "--limit":
-			if i+1 < len(args) {
-				if n, err := strconv.ParseUint(args[i+1], 10, 64); err == nil {
-					limitKiB = n
-					i++
-					continue
-				}
-			}
-		case "--proxy":
-			if i+1 < len(args) {
-				proxy = args[i+1]
-				i++
-				continue
-			}
-		case "--help", "-h":
-			fmt.Fprintln(os.Stderr, "QuickGet\n  quickget <url>...\n  --dir <path>   保存目录\n  --connections N  连接数（默认 16）\n  --limit KiB/s  全局限速（0 不限）\n  --proxy URL    HTTP/SOCKS5 代理\n  --gui          打开界面")
-			return 0
-		default:
-			urls = append(urls, args[i])
-		}
-	}
-	if len(urls) == 0 {
-		fmt.Fprintln(os.Stderr, "请提供 URL。用法见 quickget --help。")
-		return 2
-	}
-
-	ua := core.DefaultUA()
-	limiter := core.NewDownloadLimiter(limitKiB * 1024)
-	var failed int
-	for _, u := range urls {
-		proto := core.DetectProtocol(u)
-		if proto == core.ProtocolUnknown {
-			fmt.Fprintf(os.Stderr, "无法识别的协议：%s\n", u)
-			failed++
-			continue
-		}
-		var name string
-		switch proto {
-		case core.ProtocolHLS:
-			name = core.DefaultHLSFilename(u)
-		case core.ProtocolMagnet:
-			name = core.FilenameFromSource(u)
-		default:
-			name = core.FilenameFromURL(u)
-		}
-		filename, dest := core.UniquePath(dir, name)
-		fmt.Fprintf(os.Stderr, "→ %s\n", filename)
-		outputDir := ""
-		if proto == core.ProtocolMagnet {
-			outputDir = dest
-		}
-		task := core.NewTask(proto, u, filename, dir, connections, 0, outputDir)
-		task.StartedAt = nil
-		progress := core.NewLiveProgress(0, 0)
-		ctrl := core.NewControl()
-		meta := core.NewLiveMeta()
-		outcome := core.RunTask(&task, ua, progress, ctrl, meta, limiter, proxy)
-		switch outcome.Kind {
-		case core.OutcomeCompleted:
-			fmt.Fprintf(os.Stderr, "  完成 %s (%s)\n", outcome.Path, core.FmtSize(outcome.Size))
-		case core.OutcomeFailed:
-			fmt.Fprintf(os.Stderr, "  失败：%s\n", outcome.Error)
-			failed++
-		default:
-			fmt.Fprintf(os.Stderr, "  已中止：%v\n", outcome.Kind)
-			failed++
-		}
-	}
-	if failed > 0 {
-		return 1
-	}
-	return 0
+	return cli.Run(args, os.Stdout, os.Stderr, cli.RunConfig{
+		ProgramName: "quickget",
+		HasGUI:      true,
+	})
 }

@@ -511,37 +511,8 @@ func (r *Root) applyNetdiskBatchStreaming(
 		}
 	}
 
-	taskID := uuid.NewString()
-	folderName, outDir := core.UniquePath(r.settings.SaveDir, probed.RootName)
-	manifestPath, _ := core.NetdiskManifestPath(taskID)
-	var sekey string
-	if nd.Sekey != nil {
-		sekey = strings.TrimSpace(*nd.Sekey)
-	}
-	task := core.Task{
-		ID:          taskID,
-		URL:         nd.ShareURL,
-		Filename:    folderName,
-		SaveDir:     r.settings.SaveDir,
-		Protocol:    core.ProtocolNetdisk,
-		Status:      core.StatusQueued,
-		Connections: r.settings.ConnectionsClamped(),
-		CreatedAt:   time.Now().Unix(),
-		Referer:     nd.ShareURL,
-		Cookies:     netdiskCookies,
-		UserAgent:   ua,
-		OutputDir:   outDir,
-		MaxPartSize: provider.MaxPartSize(),
-		Netdisk: &core.NetdiskTaskMeta{
-			Provider:     provider.ID(),
-			ShareURL:     nd.ShareURL,
-			Dir:          nd.Dir,
-			Sekey:        sekey,
-			JSToken:      nd.JSToken,
-			ManifestPath: manifestPath,
-			Scanning:     true,
-		},
-	}
+	task := core.BuildNetdiskBatchTask(provider, nd, probed.RootName, r.settings.SaveDir, r.settings.ConnectionsClamped(), netdiskCookies, ua)
+	folderName := task.Filename
 	r.tasks = slices.Insert(r.tasks, 0, task)
 	r.status = core.Bilingual(func(l core.Language) string {
 		if l == core.LanguageEn {
