@@ -373,6 +373,7 @@ func newCaptureTask(job core.CaptureJob, status core.TaskStatus, saveDir string,
 		Connections:    connections,
 		CreatedAt:      time.Now().Unix(),
 		Referer:        job.Referer,
+		DedupeKey:      job.DedupeKey,
 		Cookies:        job.Cookies,
 		UserAgent:      job.UA,
 		OutputDir:      outputDir,
@@ -534,8 +535,13 @@ func (r *Root) applyNetdiskResult(
 		if f.NeedsCookies {
 			cookies = downloadCookies
 		}
+		dedupeKey := ""
+		if f.FsID != "" {
+			dedupeKey = provider.ID() + ":" + f.FsID
+		}
 		jobs = append(jobs, core.CaptureJob{
 			URL:            f.Dlink,
+			DedupeKey:      dedupeKey,
 			Referer:        referer,
 			UA:             fileUA,
 			Cookies:        cookies,
@@ -560,7 +566,15 @@ func (r *Root) applyNetdiskResult(
 func (r *Root) adoptNetdiskFile(referer string, file core.ResolvedFile, ua string, maxPartSize uint64, downloadCookies, cleanupCookies string) ([]string, bool) {
 	idx := -1
 	localName := file.LocalName()
+	dedupeKey := ""
+	if file.FsID != "" {
+		dedupeKey = "baidu:" + file.FsID
+	}
 	for i := range r.tasks {
+		if dedupeKey != "" && r.tasks[i].DedupeKey == dedupeKey {
+			idx = i
+			break
+		}
 		if r.tasks[i].Referer == referer && r.tasks[i].Filename == localName {
 			idx = i
 			break
@@ -570,6 +584,9 @@ func (r *Root) adoptNetdiskFile(referer string, file core.ResolvedFile, ua strin
 		return nil, false
 	}
 	task := &r.tasks[idx]
+	if dedupeKey != "" {
+		task.DedupeKey = dedupeKey
+	}
 	requeue := func() {
 		task.URL = file.Dlink
 		task.UserAgent = ua

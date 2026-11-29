@@ -111,6 +111,23 @@ func TestOutcomeFilenameKeepsNestedSharePath(t *testing.T) {
 	}
 }
 
+func TestAdoptNetdiskFileUsesStableFsIDAfterRelocation(t *testing.T) {
+	dir := t.TempDir()
+	settings := core.DefaultSettings()
+	settings.SaveDir = dir
+	r := NewRoot(settings, nil, func(func()) {}, nil)
+	defer r.Close()
+	r.tasks = []core.Task{{
+		ID: "old", URL: "old", Filename: "资料 (1)/a.zip", SaveDir: dir,
+		Protocol: core.ProtocolHTTP, Status: core.StatusCompleted, Referer: "share",
+		DedupeKey: "baidu:123",
+	}}
+	file := core.ResolvedFile{Dlink: "new", Filename: "a.zip", RelativePath: "资料/a.zip", FsID: "123"}
+	if _, ok := r.adoptNetdiskFile("share", file, "ua", 0, "", ""); !ok {
+		t.Fatal("relocated netdisk file was not adopted")
+	}
+}
+
 func TestTransferDirAndCleanupScoping(t *testing.T) {
 	dir, ok := TransferDir("/QuickGet/tmp/abc123/a.zip")
 	if !ok || dir != "/QuickGet/tmp/abc123" {
@@ -202,7 +219,8 @@ func TestAddCaptureBatchReservesDuplicateNames(t *testing.T) {
 	dir := t.TempDir()
 	settings := core.DefaultSettings()
 	settings.SaveDir = dir
-	r := NewRoot(settings, nil, nil, nil)
+	r := NewRoot(settings, nil, func(func()) {}, nil)
+	defer r.Close()
 	added := r.addCaptureBatch([]core.CaptureJob{
 		{URL: "https://example.com/1", Filename: "dir/file.zip"},
 		{URL: "https://example.com/2", Filename: "dir/file.zip"},

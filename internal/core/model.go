@@ -75,6 +75,8 @@ type Task struct {
 	StartedAt  *int64 `json:"started_at,omitempty"`
 	FinishedAt *int64 `json:"finished_at,omitempty"`
 	Referer    string `json:"referer,omitempty"`
+	// DedupeKey 是网盘侧稳定文件身份；dlink 每次解析都会变，不能用它去重。
+	DedupeKey string `json:"dedupe_key,omitempty"`
 	// Cookies 是浏览器扩展带过来的 Cookie 头，登录态下载靠它。
 	Cookies string `json:"cookies,omitempty"`
 	// UserAgent 覆盖设置里的 UA。扩展会带上浏览器真实 UA。

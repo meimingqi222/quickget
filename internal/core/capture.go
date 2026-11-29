@@ -34,6 +34,8 @@ type CaptureJob struct {
 	UA      string `json:"ua,omitempty"`
 	// Filename 是扩展推断的建议文件名。
 	Filename string `json:"filename,omitempty"`
+	// DedupeKey 是已解析下载的稳定来源身份，用于同文件去重。
+	DedupeKey string `json:"dedupe_key,omitempty"`
 	// Netdisk 是网盘分享任务。兼容旧版消息里的 "baidu" 字段。
 	Netdisk *NetdiskRequest `json:"netdisk,omitempty"`
 	// MaxPartSize 是单个 Range 请求的最大字节数，0 表示不限制。
