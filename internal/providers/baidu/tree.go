@@ -1403,7 +1403,6 @@ func (s baiduSession) resolveChunkViaShareDownload(ctx context.Context, sess *ba
 		}
 		if errno := baiduErrnoOfJSON(text); errno == baiduErrnoNeedVcode {
 			// 账号被风控要求图形验证码；答案是一次性的，无论对错都作废换新码重新挑战。
-			logf("百度 sharedownload errno=-20（提交验证码=%q vcode_str=%dB）：%s", sess.Vcode, len(sess.VcodeStr), core.TruncateHead(text, 800))
 			sess.Vcode, sess.VcodeStr = "", ""
 			return nil, s.captchaChallengeForDownload(ctx, sess, errors.New("百度要求输入图形验证码"))
 		}
