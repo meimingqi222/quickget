@@ -122,8 +122,9 @@ const (
 	baiduContextPageSize = 1000
 	// baiduDirScanWorkers：目录树 BFS 并发工作协程数，大幅加速数百/数千子目录扫描。
 	baiduDirScanWorkers = 8
-	// baiduResolveBatchSize：单次 sharedownload 请求最大 fid 数。
-	baiduResolveBatchSize = 50
+	// baiduResolveBatchSize：单次 sharedownload 请求最大 fid 数。风控期验证码按
+	// 调用次数计，批越大同样文件量触发挑战越少。
+	baiduResolveBatchSize = 100
 	// baiduTransferBatchSize：无逆向模块时单次转存最大文件数，兼顾免费账号 500 上限与空间清理粒度。
 	baiduTransferBatchSize = 20
 	// baiduMaxEnumDepth / baiduMaxEnumFiles：防恶意循环目录或超大分享耗尽内存。
@@ -1310,6 +1311,9 @@ func BaiduResolveBatch(ctx context.Context, res *core.ShareEnumResult, items []c
 		itemByFsID[it.FsID] = it
 	}
 
+	// sdBlocked 记忆 sharedownload 已触发验证码风控：本批剩余 chunk 直接走转存，
+	// 不再每次先撞一次必败的 sharedownload 白耗风控计数。
+	sdBlocked := false
 	for start := 0; start < len(needResolve); start += baiduResolveBatchSize {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1321,18 +1325,25 @@ func BaiduResolveBatch(ctx context.Context, res *core.ShareEnumResult, items []c
 			fids = append(fids, it.FsID)
 		}
 
-		resolved, err := s.resolveChunkViaShareDownload(ctx, sess, fids)
-		if err != nil {
-			// 验证码挑战必须直接上抛给用户作答：转存回退同样被风控拦住，
-			// 还掩盖真正的挑战导致任务失败。
-			var ce *core.CaptchaError
-			if errors.As(err, &ce) {
-				return nil, err
-			}
-		}
-		if err != nil && HasBDUSS(sess.Cookies) {
-			logf("百度批量 sharedownload 失败（%d 个文件）：%v，回退分批转存", len(fids), err)
+		var resolved []core.ResolvedFile
+		var err error
+		if sdBlocked && HasBDUSS(sess.Cookies) {
 			resolved, err = s.resolveChunkViaTransfer(ctx, sess, chunk)
+		} else {
+			resolved, err = s.resolveChunkViaShareDownload(ctx, sess, fids)
+			if err != nil && HasBDUSS(sess.Cookies) {
+				// 转存是另一条接口、不共享 sharedownload 的风控计数：sharedownload 被风控
+				// （含验证码挑战）时先试转存，大概率能全自动绕开挑战；转存也失败再
+				// 把原始错误（验证码挑战）上抛给用户作答。
+				var ce *core.CaptchaError
+				if errors.As(err, &ce) {
+					sdBlocked = true
+				}
+				logf("百度批量 sharedownload 失败（%d 个文件）：%v，回退分批转存", len(fids), err)
+				if tResolved, terr := s.resolveChunkViaTransfer(ctx, sess, chunk); terr == nil {
+					resolved, err = tResolved, nil
+				}
+			}
 		}
 		if err != nil {
 			return nil, err
