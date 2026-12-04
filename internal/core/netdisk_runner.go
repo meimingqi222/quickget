@@ -26,6 +26,37 @@ type NetdiskDownloadOptions struct {
 	Ctrl        *Control
 	Meta        *LiveMeta
 	OnStatus    func(string) // 可选：阶段提示（如账号档位、探测完成）
+	// CaptchaHandler 在网盘要求图形验证码时调用，返回用户输入的答案。
+	CaptchaHandler func(*CaptchaError) (string, error)
+}
+
+const maxCaptchaAttempts = 5
+
+func asCaptchaError(err error) *CaptchaError {
+	var ce *CaptchaError
+	if errors.As(err, &ce) {
+		return ce
+	}
+	return nil
+}
+
+// applyCaptchaAnswer 将交互入口返回的答案写回请求；nil handler 时保留原挑战。
+func applyCaptchaAnswer(handler func(*CaptchaError) (string, error), ce *CaptchaError, req *NetdiskRequest) error {
+	if handler == nil {
+		return ce
+	}
+	answer, err := handler(ce)
+	if err != nil {
+		return err
+	}
+	answer = strings.TrimSpace(answer)
+	if answer == "" {
+		return errors.New("验证码不能为空")
+	}
+	req.Vcode = answer
+	req.VcodeStr = ce.VcodeStr
+	req.CaptchaKind = ce.Kind
+	return nil
 }
 
 // ListNetdiskShare 枚举一个网盘分享链接下的全部叶子文件（不执行下载与转存）。
@@ -179,20 +210,48 @@ func DownloadNetdiskShare(ctx context.Context, provider ShareProvider, req Netdi
 	// 1. 支持流式探测的插件：先做 <1s 轻量顶层探测以区分单文件与多文件/文件夹。
 	if sp, ok := provider.(ShareStreamProvider); ok {
 		notify(fmt.Sprintf("%s：正在探测分享内容…", provider.DisplayName()))
-		probed, err := sp.ProbeRoot(ctx, req, rawCookies, apiUA)
-		if err != nil {
+		var probed *ShareEnumResult
+		for attempt := 0; ; attempt++ {
+			var err error
+			probed, err = sp.ProbeRoot(ctx, req, rawCookies, apiUA)
+			if err == nil {
+				break
+			}
 			if opts.Ctrl.Interrupted() || ctx.Err() != nil {
 				return FromInterrupt(opts.Ctrl, opts.Progress.Downloaded(), opts.Progress.Total())
 			}
-			return Failed(err.Error())
+			ce := asCaptchaError(err)
+			if ce == nil || opts.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+				return FailedCause(err)
+			}
+			if err := applyCaptchaAnswer(opts.CaptchaHandler, ce, &req); err != nil {
+				return Failed(err.Error())
+			}
 		}
 		if probed.IsSingleFile() {
-			files, rerr := sp.ResolveBatch(ctx, probed, probed.Files, apiUA)
-			if rerr != nil {
+			var files []ResolvedFile
+			for attempt := 0; ; attempt++ {
+				rerr := error(nil)
+				files, rerr = sp.ResolveBatch(ctx, probed, probed.Files, apiUA)
+				if rerr == nil {
+					break
+				}
 				if opts.Ctrl.Interrupted() || ctx.Err() != nil {
 					return FromInterrupt(opts.Ctrl, opts.Progress.Downloaded(), opts.Progress.Total())
 				}
-				return Failed(rerr.Error())
+				ce := asCaptchaError(rerr)
+				if ce == nil || opts.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+					return FailedCause(rerr)
+				}
+				if err := applyCaptchaAnswer(opts.CaptchaHandler, ce, &req); err != nil {
+					return Failed(err.Error())
+				}
+				if probed.Extra == nil {
+					probed.Extra = map[string]string{}
+				}
+				probed.Extra["vcode"] = req.Vcode
+				probed.Extra["vcode_str"] = req.VcodeStr
+				probed.Extra["captcha_kind"] = req.CaptchaKind
 			}
 			if len(files) == 0 {
 				return Failed("分享里没有可下载的文件")
@@ -205,6 +264,7 @@ func DownloadNetdiskShare(ctx context.Context, provider ShareProvider, req Netdi
 			rootName = strings.TrimSpace(opts.OutputName)
 		}
 		task := BuildNetdiskBatchTask(provider, req, rootName, opts.SaveDir, opts.Connections, rawCookies, apiUA)
+		task.CaptchaHandler = opts.CaptchaHandler
 		// CLI 侧一次性运行完后清理侧车 Manifest（暂停/中止时保留以便后续排查或续传）。
 		outcome := DownloadNetdiskBatch(&task, apiUA, opts.Progress, opts.Ctrl, opts.Meta, opts.Limiter, opts.Proxy)
 		if outcome.Kind == OutcomeCompleted && task.Netdisk != nil && task.Netdisk.ManifestPath != "" {
@@ -216,12 +276,23 @@ func DownloadNetdiskShare(ctx context.Context, provider ShareProvider, req Netdi
 	// 2. 仅实现基础 ShareProvider / ShareBatchProvider 的插件：
 	//    单文件走单文件 HTTP，多文件统一复用 DownloadNetdiskBatch 聚合下载。
 	notify(fmt.Sprintf("%s：正在解析分享链接…", provider.DisplayName()))
-	files, err := provider.Resolve(req, rawCookies, apiUA)
-	if err != nil {
+	var files []ResolvedFile
+	for attempt := 0; ; attempt++ {
+		var err error
+		files, err = provider.Resolve(req, rawCookies, apiUA)
+		if err == nil {
+			break
+		}
 		if opts.Ctrl.Interrupted() || ctx.Err() != nil {
 			return FromInterrupt(opts.Ctrl, opts.Progress.Downloaded(), opts.Progress.Total())
 		}
-		return Failed(err.Error())
+		ce := asCaptchaError(err)
+		if ce == nil || opts.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+			return FailedCause(err)
+		}
+		if err := applyCaptchaAnswer(opts.CaptchaHandler, ce, &req); err != nil {
+			return Failed(err.Error())
+		}
 	}
 	if len(files) == 0 {
 		return Failed("分享里没有可下载的文件")
@@ -235,6 +306,7 @@ func DownloadNetdiskShare(ctx context.Context, provider ShareProvider, req Netdi
 		rootName = provider.DisplayName()
 	}
 	task := BuildNetdiskBatchTask(provider, req, rootName, opts.SaveDir, opts.Connections, rawCookies, apiUA)
+	task.CaptchaHandler = opts.CaptchaHandler
 	outcome := DownloadNetdiskBatch(&task, apiUA, opts.Progress, opts.Ctrl, opts.Meta, opts.Limiter, opts.Proxy)
 	if outcome.Kind == OutcomeCompleted && task.Netdisk != nil && task.Netdisk.ManifestPath != "" {
 		RemoveNetdiskManifest(task.Netdisk.ManifestPath)

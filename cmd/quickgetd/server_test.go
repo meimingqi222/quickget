@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +45,24 @@ func call(t *testing.T, srv *httptest.Server, method, path, auth, body string) (
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b)
+}
+
+func TestWriteCaptchaChallengeIncludesKindAndStage(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ce := &core.CaptchaError{VcodeStr: "challenge", Kind: core.CaptchaKindShareDownload, Err: errors.New("需要验证码")}
+	if !writeCaptchaChallenge(rec, ce, "https://pan.baidu.com/s/1abc", "BDUSS=x", core.CaptchaStageResolve) {
+		t.Fatal("captcha challenge not written")
+	}
+	if rec.Code != http.StatusPreconditionRequired {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var resp captchaResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.NeedCaptcha || resp.CaptchaKind != core.CaptchaKindShareDownload || resp.CaptchaStage != core.CaptchaStageResolve || resp.VcodeStr != "challenge" {
+		t.Fatalf("unexpected captcha response: %+v", resp)
+	}
 }
 
 func TestBearerAuthRequiresExactSchemeAndToken(t *testing.T) {
@@ -321,6 +340,7 @@ func TestBaiduScanStreamingIncrementalAndResolveCacheHit(t *testing.T) {
 				RootName: "资料包",
 				ShareID:  "10001",
 				UK:       "20002",
+				Extra:    map[string]string{"bdclnd": "fresh-randsk"},
 			}, nil
 		},
 		streamFn: func(ctx context.Context, sess *core.ShareEnumResult, req core.NetdiskRequest, ua string, onBatch func([]core.ShareEnumItem), onProgress func(core.EnumProgress)) error {
@@ -357,7 +377,7 @@ func TestBaiduScanStreamingIncrementalAndResolveCacheHit(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &startResp); err != nil {
 		t.Fatalf("unmarshal start: %v", err)
 	}
-	if startResp.SessionID == "" || startResp.Status != "scanning" || startResp.RootName != "资料包" {
+	if startResp.SessionID == "" || startResp.Status != "scanning" || startResp.RootName != "资料包" || startResp.BDCLND != "fresh-randsk" {
 		t.Fatalf("unexpected startResp: %+v", startResp)
 	}
 
@@ -375,7 +395,7 @@ func TestBaiduScanStreamingIncrementalAndResolveCacheHit(t *testing.T) {
 	}
 	var poll1 scanBaiduResponse
 	_ = json.Unmarshal([]byte(body), &poll1)
-	if poll1.Status != "scanning" || poll1.NextOffset != 2 || poll1.TotalFiles != 2 || len(poll1.Files) != 2 {
+	if poll1.Status != "scanning" || poll1.NextOffset != 2 || poll1.TotalFiles != 2 || len(poll1.Files) != 2 || poll1.BDCLND != "fresh-randsk" {
 		t.Fatalf("unexpected poll1: %+v", poll1)
 	}
 

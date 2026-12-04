@@ -235,12 +235,23 @@ func DownloadNetdiskBatch(task *Task, ua string, progress *LiveProgress, ctrl *C
 	if manifest == nil {
 		if hasStream {
 			// 一级能力：轻量顶层探测（<1s）后立刻启动「边扫边下」双池并发。
-			probed, err := streamProvider.ProbeRoot(ctrl.Context(), ndReq, task.Cookies, apiUA)
-			if err != nil {
+			var probed *ShareEnumResult
+			for attempt := 0; ; attempt++ {
+				var err error
+				probed, err = streamProvider.ProbeRoot(ctrl.Context(), ndReq, task.Cookies, apiUA)
+				if err == nil {
+					break
+				}
 				if ctrl.Interrupted() {
 					return FromInterrupt(ctrl, progress.Downloaded(), progress.Total())
 				}
-				return Failed(fmt.Sprintf("探测网盘目录失败：%v", err))
+				ce := asCaptchaError(err)
+				if ce == nil || task.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+					return FailedCause(fmt.Errorf("探测网盘目录失败：%w", err))
+				}
+				if err := applyCaptchaAnswer(task.CaptchaHandler, ce, &ndReq); err != nil {
+					return Failed(err.Error())
+				}
 			}
 			sess = probed
 			manifest = &NetdiskManifest{
@@ -253,12 +264,23 @@ func DownloadNetdiskBatch(task *Task, ua string, progress *LiveProgress, ctrl *C
 			needStreamScan = true
 		} else if hasBatch {
 			// 二级能力：全量枚举后按滑动窗口分批换链。
-			res, err := batchProvider.Enumerate(ctrl.Context(), ndReq, task.Cookies, apiUA, nil)
-			if err != nil {
+			var res *ShareEnumResult
+			for attempt := 0; ; attempt++ {
+				var err error
+				res, err = batchProvider.Enumerate(ctrl.Context(), ndReq, task.Cookies, apiUA, nil)
+				if err == nil {
+					break
+				}
 				if ctrl.Interrupted() {
 					return FromInterrupt(ctrl, progress.Downloaded(), progress.Total())
 				}
-				return Failed(fmt.Sprintf("枚举网盘目录失败：%v", err))
+				ce := asCaptchaError(err)
+				if ce == nil || task.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+					return FailedCause(fmt.Errorf("枚举网盘目录失败：%w", err))
+				}
+				if err := applyCaptchaAnswer(task.CaptchaHandler, ce, &ndReq); err != nil {
+					return Failed(err.Error())
+				}
 			}
 			sess = res
 			manifest = ManifestFromEnumResult(res)
@@ -277,12 +299,23 @@ func DownloadNetdiskBatch(task *Task, ua string, progress *LiveProgress, ctrl *C
 			}
 		} else {
 			// 三级能力（最简插件仅实现 ShareProvider.Resolve）：一次性解析后复用聚合下载引擎。
-			files, err := provider.Resolve(ndReq, task.Cookies, apiUA)
-			if err != nil {
+			var files []ResolvedFile
+			for attempt := 0; ; attempt++ {
+				var err error
+				files, err = provider.Resolve(ndReq, task.Cookies, apiUA)
+				if err == nil {
+					break
+				}
 				if ctrl.Interrupted() {
 					return FromInterrupt(ctrl, progress.Downloaded(), progress.Total())
 				}
-				return Failed(fmt.Sprintf("解析网盘分享失败：%v", err))
+				ce := asCaptchaError(err)
+				if ce == nil || task.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+					return FailedCause(fmt.Errorf("解析网盘分享失败：%w", err))
+				}
+				if err := applyCaptchaAnswer(task.CaptchaHandler, ce, &ndReq); err != nil {
+					return Failed(err.Error())
+				}
 			}
 			items := make([]NetdiskManifestItem, 0, len(files))
 			for i, f := range files {
@@ -308,13 +341,22 @@ func DownloadNetdiskBatch(task *Task, ua string, progress *LiveProgress, ctrl *C
 		}
 	} else if hasStream {
 		// 已有完整 Manifest：跳过目录重扫，直接重建轻量会话。
-		var err error
-		sess, err = streamProvider.PrepareSession(ctrl.Context(), ndReq, task.Cookies, apiUA, manifest.sessionHint())
-		if err != nil {
+		for attempt := 0; ; attempt++ {
+			var err error
+			sess, err = streamProvider.PrepareSession(ctrl.Context(), ndReq, task.Cookies, apiUA, manifest.sessionHint())
+			if err == nil {
+				break
+			}
 			if ctrl.Interrupted() {
 				return FromInterrupt(ctrl, progress.Downloaded(), progress.Total())
 			}
-			return Failed(fmt.Sprintf("刷新网盘会话失败：%v", err))
+			ce := asCaptchaError(err)
+			if ce == nil || task.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+				return FailedCause(fmt.Errorf("刷新网盘会话失败：%w", err))
+			}
+			if err := applyCaptchaAnswer(task.CaptchaHandler, ce, &ndReq); err != nil {
+				return Failed(err.Error())
+			}
 		}
 		if manifest.ShareID == "" {
 			manifest.ShareID = sess.ShareID
@@ -327,13 +369,22 @@ func DownloadNetdiskBatch(task *Task, ua string, progress *LiveProgress, ctrl *C
 		}
 	} else if hasBatch {
 		// 未实现 PrepareSession 的二级插件：重建会话回退到 Enumerate。
-		var err error
-		sess, err = batchProvider.Enumerate(ctrl.Context(), ndReq, task.Cookies, apiUA, nil)
-		if err != nil {
+		for attempt := 0; ; attempt++ {
+			var err error
+			sess, err = batchProvider.Enumerate(ctrl.Context(), ndReq, task.Cookies, apiUA, nil)
+			if err == nil {
+				break
+			}
 			if ctrl.Interrupted() {
 				return FromInterrupt(ctrl, progress.Downloaded(), progress.Total())
 			}
-			return Failed(fmt.Sprintf("刷新网盘会话失败：%v", err))
+			ce := asCaptchaError(err)
+			if ce == nil || task.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+				return FailedCause(fmt.Errorf("刷新网盘会话失败：%w", err))
+			}
+			if err := applyCaptchaAnswer(task.CaptchaHandler, ce, &ndReq); err != nil {
+				return Failed(err.Error())
+			}
 		}
 	}
 
@@ -484,58 +535,71 @@ func DownloadNetdiskBatch(task *Task, ua string, progress *LiveProgress, ctrl *C
 		scanWg.Add(1)
 		go func() {
 			defer scanWg.Done()
-			err := streamProvider.StreamEnumerate(ctrl.Context(), sess, ndReq, apiUA, func(batch []ShareEnumItem) {
-				stateMu.Lock()
-				addedPending := 0
-				for _, f := range batch {
-					if f.FsID == "" || seenFsID[f.FsID] {
-						continue
-					}
-					seenFsID[f.FsID] = true
-					item := NetdiskManifestItem{
-						FsID:       f.FsID,
-						RelPath:    f.RelPath,
-						Name:       f.Name,
-						ServerPath: f.ServerPath,
-						Size:       f.Size,
-						MD5:        f.MD5,
-						Status:     "pending",
-					}
-					// 顺带缓存流式枚举带回的直链，免去二次换链；是否附带 Cookie 由插件 DownloadOptions 策略裁决。
-					if f.Dlink != "" {
-						dlinkMu.Lock()
-						dlinkCache[f.FsID] = ResolvedFile{
-							Dlink:        f.Dlink,
-							Filename:     f.Name,
-							Size:         f.Size,
-							FsID:         f.FsID,
-							RelPath:      f.RelPath,
-							NeedsCookies: true,
-							ExpiresAt:    f.ExpiresAt,
+			var err error
+			for attempt := 0; ; attempt++ {
+				err = streamProvider.StreamEnumerate(ctrl.Context(), sess, ndReq, apiUA, func(batch []ShareEnumItem) {
+					stateMu.Lock()
+					addedPending := 0
+					for _, f := range batch {
+						if f.FsID == "" || seenFsID[f.FsID] {
+							continue
 						}
-						dlinkMu.Unlock()
+						seenFsID[f.FsID] = true
+						item := NetdiskManifestItem{
+							FsID:       f.FsID,
+							RelPath:    f.RelPath,
+							Name:       f.Name,
+							ServerPath: f.ServerPath,
+							Size:       f.Size,
+							MD5:        f.MD5,
+							Status:     "pending",
+						}
+						// 顺带缓存流式枚举带回的直链，免去二次换链；是否附带 Cookie 由插件 DownloadOptions 策略裁决。
+						if f.Dlink != "" {
+							dlinkMu.Lock()
+							dlinkCache[f.FsID] = ResolvedFile{
+								Dlink:        f.Dlink,
+								Filename:     f.Name,
+								Size:         f.Size,
+								FsID:         f.FsID,
+								RelPath:      f.RelPath,
+								NeedsCookies: true,
+								ExpiresAt:    f.ExpiresAt,
+							}
+							dlinkMu.Unlock()
+						}
+						// 若本地已有完整成品（如之前暂停后重扫），秒级跳过。
+						if rel, ok := safeRelative(item.RelPath); !ok {
+							item.Status = "failed"
+							item.Error = "非法文件路径"
+						} else if info, serr := os.Stat(filepath.Join(outDir, rel)); serr == nil && !info.IsDir() && (item.Size == 0 || uint64(info.Size()) == item.Size) {
+							item.Status = "completed"
+							item.Downloaded = uint64(info.Size())
+						}
+						idx := len(manifest.Items)
+						manifest.Items = append(manifest.Items, item)
+						totalBytes += item.Size
+						if item.Status == "pending" {
+							pendingIdx = append(pendingIdx, idx)
+							addedPending++
+						}
 					}
-					// 若本地已有完整成品（如之前暂停后重扫），秒级跳过。
-					if rel, ok := safeRelative(item.RelPath); !ok {
-						item.Status = "failed"
-						item.Error = "非法文件路径"
-					} else if info, serr := os.Stat(filepath.Join(outDir, rel)); serr == nil && !info.IsDir() && (item.Size == 0 || uint64(info.Size()) == item.Size) {
-						item.Status = "completed"
-						item.Downloaded = uint64(info.Size())
+					if addedPending > 0 {
+						queueCond.Broadcast()
 					}
-					idx := len(manifest.Items)
-					manifest.Items = append(manifest.Items, item)
-					totalBytes += item.Size
-					if item.Status == "pending" {
-						pendingIdx = append(pendingIdx, idx)
-						addedPending++
-					}
+					stateMu.Unlock()
+				}, nil)
+				if err == nil || ctrl.Interrupted() {
+					break
 				}
-				if addedPending > 0 {
-					queueCond.Broadcast()
+				ce := asCaptchaError(err)
+				if ce == nil || task.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+					break
 				}
-				stateMu.Unlock()
-			}, nil)
+				if applyCaptchaAnswer(task.CaptchaHandler, ce, &ndReq) != nil {
+					break
+				}
+			}
 
 			stateMu.Lock()
 			scanDone = true
@@ -614,21 +678,38 @@ func DownloadNetdiskBatch(task *Task, ua string, progress *LiveProgress, ctrl *C
 
 		var resolved []ResolvedFile
 		var err error
-		if hasBatch && sess != nil {
-			resolved, err = batchProvider.ResolveBatch(ctrl.Context(), sess, batch, apiUA)
-		} else {
-			fids := make([]string, 0, len(batch))
-			for _, b := range batch {
-				if b.FsID != "" {
-					fids = append(fids, b.FsID)
+		for attempt := 0; ; attempt++ {
+			if hasBatch && sess != nil {
+				resolved, err = batchProvider.ResolveBatch(ctrl.Context(), sess, batch, apiUA)
+			} else {
+				fids := make([]string, 0, len(batch))
+				for _, b := range batch {
+					if b.FsID != "" {
+						fids = append(fids, b.FsID)
+					}
 				}
+				reqCopy := ndReq
+				reqCopy.Fids = fids
+				resolved, err = provider.Resolve(reqCopy, task.Cookies, apiUA)
 			}
-			reqCopy := ndReq
-			reqCopy.Fids = fids
-			resolved, err = provider.Resolve(reqCopy, task.Cookies, apiUA)
-		}
-		if err != nil {
-			return ResolvedFile{}, err
+			if err == nil {
+				break
+			}
+			ce := asCaptchaError(err)
+			if ce == nil || task.CaptchaHandler == nil || attempt >= maxCaptchaAttempts {
+				return ResolvedFile{}, err
+			}
+			if err := applyCaptchaAnswer(task.CaptchaHandler, ce, &ndReq); err != nil {
+				return ResolvedFile{}, err
+			}
+			if sess != nil {
+				if sess.Extra == nil {
+					sess.Extra = map[string]string{}
+				}
+				sess.Extra["vcode"] = ndReq.Vcode
+				sess.Extra["vcode_str"] = ndReq.VcodeStr
+				sess.Extra["captcha_kind"] = ndReq.CaptchaKind
+			}
 		}
 		dlinkMu.Lock()
 		for _, rf := range resolved {
@@ -803,10 +884,10 @@ func DownloadNetdiskBatch(task *Task, ua string, progress *LiveProgress, ctrl *C
 		return FromInterrupt(ctrl, done, total)
 	}
 	if scanErr != nil && totalFiles == 0 {
-		return Failed(fmt.Sprintf("扫描网盘目录失败：%v", scanErr))
+		return FailedCause(fmt.Errorf("扫描网盘目录失败：%w", scanErr))
 	}
 	if scanErr != nil {
-		return Failed(fmt.Sprintf("目录扫描中断（已完成 %d/%d，点击重试继续）：%v", comp, totalFiles, scanErr))
+		return FailedCause(fmt.Errorf("目录扫描中断（已完成 %d/%d，点击重试继续）：%w", comp, totalFiles, scanErr))
 	}
 	if fail > 0 {
 		firstErr := firstManifestError(manifest.Items)

@@ -44,9 +44,11 @@ type Options struct {
 
 // RunConfig 允许调用方定制帮助文案中的程序名与是否展示 --gui 提示。
 type RunConfig struct {
-	ProgramName string
-	HasGUI      bool
-	NoSignals   bool // 单元测试可置 true 跳过全局信号注册
+	ProgramName     string
+	HasGUI          bool
+	NoSignals       bool // 单元测试可置 true 跳过全局信号注册
+	CaptchaInput    io.Reader
+	CaptchaImageDir string
 }
 
 // Run 执行 CLI 主流程并返回进程退出码。
@@ -146,6 +148,11 @@ func Run(args []string, stdout, stderr io.Writer, cfg RunConfig) int {
 		ua = core.DefaultUA()
 	}
 	limiter := core.NewDownloadLimiter(opts.LimitKiB * 1024)
+	captchaInput := cfg.CaptchaInput
+	if captchaInput == nil {
+		captchaInput = os.Stdin
+	}
+	prompter := captchaPrompter{in: captchaInput, out: stderr, imageDir: cfg.CaptchaImageDir}
 
 	var failed int
 	for _, u := range opts.URLs {
@@ -164,7 +171,7 @@ func Run(args []string, stdout, stderr io.Writer, cfg RunConfig) int {
 				failed++
 				continue
 			}
-			if err := runListNetdisk(ctx, provider, u, opts, cookies, ua, stdout, stderr); err != nil {
+			if err := runListNetdisk(ctx, provider, u, opts, cookies, ua, stdout, stderr, prompter); err != nil {
 				fmt.Fprintf(stderr, "扫描失败：%v\n", err)
 				failed++
 			}
@@ -172,7 +179,7 @@ func Run(args []string, stdout, stderr io.Writer, cfg RunConfig) int {
 		}
 
 		if isNetdisk {
-			if ok := runDownloadNetdisk(ctx, provider, u, opts, cookies, ua, limiter, stderr, setActiveCtrl); !ok {
+			if ok := runDownloadNetdisk(ctx, provider, u, opts, cookies, ua, limiter, stderr, setActiveCtrl, prompter); !ok {
 				failed++
 			}
 			continue
@@ -383,19 +390,38 @@ func runListNetdisk(
 	opts Options,
 	cookies, ua string,
 	stdout, stderr io.Writer,
+	prompter captchaPrompter,
 ) error {
 	if !opts.Quiet {
 		fmt.Fprintf(stderr, "→ [%s] 正在扫描目录…\n", provider.DisplayName())
 	}
 	req := buildNetdiskReq(provider.ID(), shareURL, opts)
 	var lastPrint time.Time
-	res, err := core.ListNetdiskShare(ctx, provider, req, cookies, ua, func(p core.EnumProgress) {
-		if opts.Quiet || time.Since(lastPrint) < 300*time.Millisecond {
-			return
+	var res *core.ShareEnumResult
+	var err error
+	for attempt := 0; ; attempt++ {
+		res, err = core.ListNetdiskShare(ctx, provider, req, cookies, ua, func(p core.EnumProgress) {
+			if opts.Quiet || time.Since(lastPrint) < 300*time.Millisecond {
+				return
+			}
+			lastPrint = time.Now()
+			fmt.Fprintf(stderr, "\r\033[K  已扫 %d 个目录，发现 %d 个文件（%s）…", p.DirsScanned, p.FilesFound, core.FmtSize(p.TotalBytes))
+		})
+		if err == nil {
+			break
 		}
-		lastPrint = time.Now()
-		fmt.Fprintf(stderr, "\r\033[K  已扫 %d 个目录，发现 %d 个文件（%s）…", p.DirsScanned, p.FilesFound, core.FmtSize(p.TotalBytes))
-	})
+		var ce *core.CaptchaError
+		if !errors.As(err, &ce) || attempt >= 5 {
+			return err
+		}
+		answer, promptErr := prompter.prompt(ce, shareURL, cookies, ua)
+		if promptErr != nil {
+			return promptErr
+		}
+		req.Vcode = answer
+		req.VcodeStr = ce.VcodeStr
+		req.CaptchaKind = ce.Kind
+	}
 	if !opts.Quiet && !lastPrint.IsZero() {
 		fmt.Fprint(stderr, "\r\033[K")
 	}
@@ -422,6 +448,7 @@ func runDownloadNetdisk(
 	limiter *core.DownloadLimiter,
 	stderr io.Writer,
 	setActiveCtrl func(*core.Control),
+	prompter captchaPrompter,
 ) bool {
 	req := buildNetdiskReq(provider.ID(), shareURL, opts)
 	progress := core.NewLiveProgress(0, 0)
@@ -446,6 +473,9 @@ func runDownloadNetdisk(
 			if !opts.Quiet {
 				fmt.Fprintf(stderr, "\r\033[K→ %s\n", msg)
 			}
+		},
+		CaptchaHandler: func(ce *core.CaptchaError) (string, error) {
+			return prompter.prompt(ce, shareURL, cookies, ua)
 		},
 	})
 	stopProg()
@@ -658,6 +688,7 @@ func printHelp(w io.Writer, cfg RunConfig) {
   --cookie-file <path>   从文件读取 Cookie（推荐，避免进入命令历史）
   --pwd <code>           网盘提取码（URL 已含 ?pwd= 时可省略；别名 --sekey）
   --remote-dir <path>    仅下载分享内的指定子目录
+  网盘验证码会自动保存为临时图片，并在终端提示输入答案。
   --list                 仅枚举并列出分享内的文件清单与总大小，不下载
   --providers            列出所有已加载的内置与外部网盘插件
 `, core.Version, cfg.ProgramName, cfg.ProgramName, guiLine)

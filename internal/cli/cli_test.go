@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -103,12 +104,20 @@ func TestRunHTTPWithCustomOutputHeadersAndCookieFile(t *testing.T) {
 }
 
 type mockCLIPan struct {
-	originURL string
-	single    bool
-	mu        sync.Mutex
-	cleaned   []string
-	gotCookie string
-	gotPwd    string
+	originURL          string
+	single             bool
+	captchaURL         string
+	captchaOnce        bool
+	captchaOnResolve   bool
+	resolveCaptchaOnce bool
+	captchaKind        string
+	mu                 sync.Mutex
+	cleaned            []string
+	gotCookie          string
+	gotPwd             string
+	gotVcode           string
+	gotVcodeStr        string
+	gotCaptchaKind     string
 }
 
 func (m *mockCLIPan) ID() string          { return "cli-mock-pan" }
@@ -147,7 +156,19 @@ func (m *mockCLIPan) ProbeRoot(_ context.Context, req core.NetdiskRequest, cooki
 	if req.Sekey != nil {
 		m.gotPwd = *req.Sekey
 	}
+	if req.Vcode != "" {
+		m.gotVcode = req.Vcode
+		m.gotVcodeStr = req.VcodeStr
+		m.gotCaptchaKind = req.CaptchaKind
+	}
+	shouldCaptcha := m.captchaOnce && req.Vcode == ""
+	if shouldCaptcha {
+		m.captchaOnce = false
+	}
 	m.mu.Unlock()
+	if shouldCaptcha {
+		return nil, &core.CaptchaError{VcodeStr: "share-str", ImgURL: m.captchaURL, Kind: m.captchaKind, Err: errors.New("需要验证码")}
+	}
 	if m.single {
 		return &core.ShareEnumResult{
 			Provider:   m.ID(),
@@ -177,7 +198,21 @@ func (m *mockCLIPan) StreamEnumerate(_ context.Context, res *core.ShareEnumResul
 func (m *mockCLIPan) PrepareSession(_ context.Context, req core.NetdiskRequest, _, _ string, _ map[string]string) (*core.ShareEnumResult, error) {
 	return &core.ShareEnumResult{Provider: m.ID(), ShareURL: req.ShareURL}, nil
 }
-func (m *mockCLIPan) ResolveBatch(_ context.Context, _ *core.ShareEnumResult, items []core.ShareEnumItem, _ string) ([]core.ResolvedFile, error) {
+func (m *mockCLIPan) ResolveBatch(_ context.Context, sess *core.ShareEnumResult, items []core.ShareEnumItem, _ string) ([]core.ResolvedFile, error) {
+	m.mu.Lock()
+	if sess != nil && sess.Extra != nil {
+		m.gotVcode = sess.Extra["vcode"]
+		m.gotVcodeStr = sess.Extra["vcode_str"]
+		m.gotCaptchaKind = sess.Extra["captcha_kind"]
+	}
+	shouldCaptcha := m.captchaOnResolve && m.resolveCaptchaOnce
+	if shouldCaptcha {
+		m.resolveCaptchaOnce = false
+	}
+	m.mu.Unlock()
+	if shouldCaptcha {
+		return nil, &core.CaptchaError{VcodeStr: "pan-str", ImgURL: m.captchaURL, Kind: m.captchaKind, Err: errors.New("需要验证码")}
+	}
 	out := make([]core.ResolvedFile, 0, len(items))
 	for _, it := range items {
 		out = append(out, core.ResolvedFile{
@@ -269,5 +304,69 @@ func TestRunNetdiskListFolderAndSingleDownload(t *testing.T) {
 	}
 	if !foundSoloCleanup {
 		t.Fatalf("expected tmp-s1 cleanup, got %v", cleaned)
+	}
+}
+
+func TestRunNetdiskListPromptsCaptchaAndRetries(t *testing.T) {
+	imageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("fake-png"))
+	}))
+	defer imageSrv.Close()
+
+	plugin := &mockCLIPan{captchaURL: imageSrv.URL, captchaOnce: true, captchaKind: core.CaptchaKindShareVerify}
+	core.RegisterProvider(plugin)
+	defer core.UnregisterProvider(plugin.ID())
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"--list", "-q", "https://pan.cli-mock.example/s/captcha-list"}, &stdout, &stderr, RunConfig{
+		NoSignals: true, CaptchaInput: strings.NewReader("ABCD\n"), CaptchaImageDir: t.TempDir(),
+	})
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "a.txt") || !strings.Contains(stderr.String(), "验证码图片已保存") {
+		t.Fatalf("unexpected output stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if plugin.gotVcode != "ABCD" || plugin.gotVcodeStr != "share-str" || plugin.gotCaptchaKind != core.CaptchaKindShareVerify {
+		t.Fatalf("captcha not forwarded: %+v", plugin)
+	}
+}
+
+func TestRunNetdiskDownloadPromptsCaptchaAndRetries(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/s1" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("solo"))
+	}))
+	defer origin.Close()
+	imageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("fake-png"))
+	}))
+	defer imageSrv.Close()
+
+	plugin := &mockCLIPan{
+		originURL: origin.URL, single: true, captchaURL: imageSrv.URL,
+		captchaOnResolve: true, resolveCaptchaOnce: true, captchaKind: core.CaptchaKindShareDownload,
+	}
+	core.RegisterProvider(plugin)
+	defer core.UnregisterProvider(plugin.ID())
+
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"-d", dir, "-q", "https://pan.cli-mock.example/s/captcha-download"}, &stdout, &stderr, RunConfig{
+		NoSignals: true, CaptchaInput: strings.NewReader("WXYZ\n"), CaptchaImageDir: t.TempDir(),
+	})
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%s", code, stderr.String())
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "solo.txt")); err != nil || string(b) != "solo" {
+		t.Fatalf("download mismatch: %q %v", b, err)
+	}
+	if plugin.gotVcode != "WXYZ" || plugin.gotVcodeStr != "pan-str" || plugin.gotCaptchaKind != core.CaptchaKindShareDownload {
+		t.Fatalf("captcha not forwarded: %+v", plugin)
 	}
 }

@@ -92,6 +92,8 @@ type Task struct {
 	CleanupCookies string `json:"cleanup_cookies,omitempty"`
 	// Netdisk 是多文件/文件夹网盘聚合任务的元数据（ProtocolNetdisk 时有效）。
 	Netdisk *NetdiskTaskMeta `json:"netdisk,omitempty"`
+	// CaptchaHandler 仅由交互入口注入，不持久化。
+	CaptchaHandler func(*CaptchaError) (string, error) `json:"-"`
 	// Peers 是当前 Peer 快照，只给界面看，不写任务文件。
 	Peers BtPeers `json:"-"`
 }

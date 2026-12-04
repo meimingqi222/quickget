@@ -44,6 +44,21 @@ type NetdiskRequest struct {
 	// 挑战时，调用方展示图片、收集输入后随下一次请求回传。
 	Vcode    string `json:"vcode,omitempty"`
 	VcodeStr string `json:"vcode_str,omitempty"`
+	// CaptchaKind 区分分享提取码验证与文件换链验证，避免把一次性验证码发给错误接口。
+	CaptchaKind string `json:"captcha_kind,omitempty"`
+}
+
+const (
+	CaptchaKindShareVerify   = "share_verify"
+	CaptchaKindShareDownload = "sharedownload"
+	CaptchaStageScan         = "scan"
+	CaptchaStageResolve      = "resolve"
+)
+
+// ShareCaptchaRefresher 为"点击刷新验证码"重新取码：百度每次取码都会废弃
+// 上一个 vcode，返回的新 vcodeStr/imgURL 须由上层覆盖旧值后展示。
+type ShareCaptchaRefresher interface {
+	RefreshCaptcha(ctx context.Context, kind, shareURL, cookies, ua string) (vcodeStr, imgURL string, err error)
 }
 
 // CaptchaError 表示网盘服务端要求输入图形验证码（风控）。携带验证码材料供上层
@@ -51,6 +66,7 @@ type NetdiskRequest struct {
 type CaptchaError struct {
 	VcodeStr string // /api/getvcode 返回的 vcode 串（提交答案时作 vcode_str 原样回传）
 	ImgURL   string // 验证码图片地址（genimage）
+	Kind     string // share_verify 或 sharedownload
 	Err      error  // 触发挑战的原始错误
 }
 

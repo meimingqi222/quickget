@@ -174,6 +174,20 @@ func (Baidu) StreamEnumerate(ctx context.Context, sess *core.ShareEnumResult, re
 func (Baidu) PrepareSession(ctx context.Context, req core.NetdiskRequest, cookies, ua string, meta map[string]string) (*core.ShareEnumResult, error) {
 	return BaiduPrepareSession(ctx, req, cookies, ua, meta["share_id"], meta["uk"])
 }
+
+// RefreshCaptcha 为"点击刷新验证码"重新取码：sharedownload 挑战走 prod=pan，
+// 提取码 verify 挑战走 prod=share（两套子系统不互通，取错答案永远过不了）。
+func (Baidu) RefreshCaptcha(ctx context.Context, kind, shareURL, cookies, ua string) (string, string, error) {
+	client, err := core.NewHTTPClient(ua, "")
+	if err != nil {
+		return "", "", err
+	}
+	s := baiduSession{client}
+	if kind == core.CaptchaKindShareDownload {
+		return s.fetchShareCaptcha(ctx, shareURL, cookies, "", "")
+	}
+	return s.fetchShareVcode(ctx, shareURL, cookies)
+}
 func (Baidu) DownloadOptions(file core.ResolvedFile, rawCookies, shareURL, defaultUA string) core.HTTPDownloadOptions {
 	var dlCookies string
 	if file.NeedsCookies && BaiduCredentialURL(file.Dlink) {
@@ -380,7 +394,11 @@ func (s baiduSession) getJSONCtx(ctx context.Context, u, referer, cookies string
 	if err != nil {
 		return nil, err
 	}
-	return decodeJSON(text)
+	v, err := decodeJSON(text)
+	if err != nil {
+		return nil, fmt.Errorf("百度网盘返回了非 JSON 响应：%s", core.TruncateHead(text, 200))
+	}
+	return v, nil
 }
 
 func (s baiduSession) fetchHTML(u, cookies string) (string, bool) {
@@ -563,7 +581,7 @@ func (s baiduSession) captchaChallenge(ctx context.Context, referer, cookies str
 	if err != nil {
 		return fmt.Errorf("需要输入验证码，且获取验证码图片失败：%v", err)
 	}
-	return &core.CaptchaError{VcodeStr: vcodeStr, ImgURL: img, Err: cause}
+	return &core.CaptchaError{VcodeStr: vcodeStr, ImgURL: img, Kind: core.CaptchaKindShareVerify, Err: cause}
 }
 
 // captchaChallengeForDownload 为 sharedownload -20 构造挑战：走 prod=pan 的 getvcode 取码。
@@ -572,7 +590,7 @@ func (s baiduSession) captchaChallengeForDownload(ctx context.Context, sess *bai
 	if err != nil {
 		return fmt.Errorf("需要输入验证码，且获取验证码图片失败：%v", err)
 	}
-	return &core.CaptchaError{VcodeStr: vcodeStr, ImgURL: img, Err: cause}
+	return &core.CaptchaError{VcodeStr: vcodeStr, ImgURL: img, Kind: core.CaptchaKindShareDownload, Err: cause}
 }
 
 // baiduErrnoOfJSON 解析 JSON 响应里的 errno；解析失败返回 -1。

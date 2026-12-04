@@ -39,13 +39,17 @@ type baiduScanSession struct {
 	status   string // "scanning" | "completed" | "failed" | "cancelled"
 	errMsg   string
 	// 验证码挑战材料（仅 status=failed 且 needCaptcha 时有效）。
-	needCaptcha bool
-	vcodeStr    string
-	captchaImg  string
-	files       []listedBaiduFile
-	totalSize   uint64
-	cancel      context.CancelFunc
-	updatedAt   time.Time
+	needCaptcha  bool
+	vcodeStr     string
+	captchaImg   string
+	captchaKind  string
+	captchaStage string
+	// bdclnd 是 verify 换来的新鲜 randsk，供上层持久化进凭据库以后免 verify。
+	bdclnd    string
+	files     []listedBaiduFile
+	totalSize uint64
+	cancel    context.CancelFunc
+	updatedAt time.Time
 }
 
 type server struct {
@@ -130,9 +134,13 @@ type scanBaiduResponse struct {
 	NextOffset int               `json:"next_offset"`
 	Files      []listedBaiduFile `json:"files"`
 	// NeedCaptcha/VcodeStr/CaptchaImg：扫描被风控要求验证码时携带材料，上层展示收集后重试。
-	NeedCaptcha bool   `json:"need_captcha,omitempty"`
-	VcodeStr    string `json:"vcode_str,omitempty"`
-	CaptchaImg  string `json:"captcha_img,omitempty"`
+	NeedCaptcha  bool   `json:"need_captcha,omitempty"`
+	VcodeStr     string `json:"vcode_str,omitempty"`
+	CaptchaImg   string `json:"captcha_img,omitempty"`
+	CaptchaKind  string `json:"captcha_kind,omitempty"`
+	CaptchaStage string `json:"captcha_stage,omitempty"`
+	// BDCLND：verify 换来的 randsk，仅传给 loopback 上层服务用于更新凭据。
+	BDCLND string `json:"bdclnd,omitempty"`
 }
 
 type providerView struct {
@@ -179,6 +187,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/baidu/list", s.authed(func(w http.ResponseWriter, r *http.Request) { s.listNetdisk(w, r, "baidu") }))
 	mux.HandleFunc("POST /v1/baidu/resolve", s.authed(func(w http.ResponseWriter, r *http.Request) { s.resolveNetdisk(w, r, "baidu") }))
 	mux.HandleFunc("POST /v1/baidu/cleanup", s.authed(func(w http.ResponseWriter, r *http.Request) { s.cleanupNetdisk(w, r, "baidu") }))
+	mux.HandleFunc("POST /v1/baidu/captcha/refresh", s.authed(func(w http.ResponseWriter, r *http.Request) { s.refreshNetdiskCaptcha(w, r, "baidu") }))
 	mux.HandleFunc("POST /v1/downloads", s.authed(s.createDownload))
 	mux.HandleFunc("GET /v1/downloads/{id}", s.authed(s.getDownload))
 	mux.HandleFunc("POST /v1/downloads/{id}/cancel", s.authed(s.cancelDownload))
@@ -514,39 +523,42 @@ type resolveBaiduItemInput struct {
 }
 
 type resolveBaiduInput struct {
-	Provider  *string                 `json:"provider,omitempty"`
-	ShareURL  *string                 `json:"share_url"`
-	Cookies   *string                 `json:"cookies"`
-	Fids      []string                `json:"fids"`
-	Items     []resolveBaiduItemInput `json:"items"`
-	Sekey     *string                 `json:"sekey"`
-	JSToken   *string                 `json:"js_token"`
-	Dir       *string                 `json:"dir"`
-	SessionID *string                 `json:"session_id"`
-	ShareID   *string                 `json:"share_id"`
-	UK        *string                 `json:"uk"`
-	Meta      map[string]string       `json:"meta,omitempty"`
-	Vcode     *string                 `json:"vcode,omitempty"`
-	VcodeStr  *string                 `json:"vcode_str,omitempty"`
+	Provider    *string                 `json:"provider,omitempty"`
+	ShareURL    *string                 `json:"share_url"`
+	Cookies     *string                 `json:"cookies"`
+	Fids        []string                `json:"fids"`
+	Items       []resolveBaiduItemInput `json:"items"`
+	Sekey       *string                 `json:"sekey"`
+	JSToken     *string                 `json:"js_token"`
+	Dir         *string                 `json:"dir"`
+	SessionID   *string                 `json:"session_id"`
+	ShareID     *string                 `json:"share_id"`
+	UK          *string                 `json:"uk"`
+	Meta        map[string]string       `json:"meta,omitempty"`
+	Vcode       *string                 `json:"vcode,omitempty"`
+	VcodeStr    *string                 `json:"vcode_str,omitempty"`
+	CaptchaKind *string                 `json:"captcha_kind,omitempty"`
 }
 
 // captchaResponse 是网盘要求图形验证码时的 428 响应体；img 已转成 data URI，
 // 上层可直接渲染（浏览器 CSP default-src 'self' 下外链图会被拦）。
 type captchaResponse struct {
-	NeedCaptcha bool   `json:"need_captcha"`
-	VcodeStr    string `json:"vcode_str"`
-	CaptchaImg  string `json:"captcha_img"`
-	Error       string `json:"error"`
+	NeedCaptcha  bool   `json:"need_captcha"`
+	VcodeStr     string `json:"vcode_str"`
+	CaptchaImg   string `json:"captcha_img"`
+	CaptchaKind  string `json:"captcha_kind,omitempty"`
+	CaptchaStage string `json:"captcha_stage,omitempty"`
+	Error        string `json:"error"`
 }
 
 // writeCaptchaChallenge 把 provider 抛出的 *core.CaptchaError 转成 428 + 图片 data URI。
 // 返回 false 表示 err 不是验证码挑战，调用方走原错误分支。
-func writeCaptchaChallenge(w http.ResponseWriter, err error, shareURL, cookies string) bool {
+func writeCaptchaChallenge(w http.ResponseWriter, err error, shareURL, cookies, stage string) bool {
 	var ce *core.CaptchaError
 	if !errors.As(err, &ce) {
 		return false
 	}
-	resp := captchaResponse{NeedCaptcha: true, VcodeStr: ce.VcodeStr, Error: ce.Err.Error()}
+	resp := captchaResponse{NeedCaptcha: true, VcodeStr: ce.VcodeStr, CaptchaKind: ce.Kind, CaptchaStage: stage, Error: ce.Err.Error()}
 	// 验证码图片请求同样带上分享会话累计的 Set-Cookie，保持与挑战会话一致。
 	if img := fetchImageDataURL(ce.ImgURL, core.MergedShareCookies(shareURL, cookies)); img != "" {
 		resp.CaptchaImg = img
@@ -732,6 +744,9 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 	if input.VcodeStr != nil {
 		req.VcodeStr = *input.VcodeStr
 	}
+	if input.CaptchaKind != nil {
+		req.CaptchaKind = *input.CaptchaKind
+	}
 
 	var probed *core.ShareEnumResult
 	var err error
@@ -780,7 +795,7 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 		}
 	}
 	if err != nil {
-		if writeCaptchaChallenge(w, err, req.ShareURL, *input.Cookies) {
+		if writeCaptchaChallenge(w, err, req.ShareURL, *input.Cookies, core.CaptchaStageScan) {
 			return
 		}
 		writeText(w, http.StatusBadGateway, err.Error())
@@ -814,6 +829,7 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 			shareID:   probed.ShareID,
 			uk:        probed.UK,
 			status:    "completed",
+			bdclnd:    probed.Extra["bdclnd"],
 			files:     listed,
 			totalSize: totalSize,
 			updatedAt: now,
@@ -828,6 +844,7 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 			ShareID:    probed.ShareID,
 			UK:         probed.UK,
 			Status:     "completed",
+			BDCLND:     probed.Extra["bdclnd"],
 			TotalFiles: len(listed),
 			TotalSize:  totalSize,
 			NextOffset: len(listed),
@@ -844,6 +861,7 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 		shareID:   probed.ShareID,
 		uk:        probed.UK,
 		status:    "scanning",
+		bdclnd:    probed.Extra["bdclnd"],
 		cancel:    cancel,
 		updatedAt: now,
 	}
@@ -888,6 +906,8 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 						scan.needCaptcha = true
 						scan.vcodeStr = ce.VcodeStr
 						scan.captchaImg = fetchImageDataURL(ce.ImgURL, *input.Cookies)
+						scan.captchaKind = ce.Kind
+						scan.captchaStage = core.CaptchaStageScan
 					} else {
 						scan.errMsg = err.Error()
 					}
@@ -898,6 +918,7 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 					if warn := probed.Extra["scan_warnings"]; warn != "" {
 						scan.errMsg = warn
 					}
+					scan.bdclnd = probed.Extra["bdclnd"]
 				}
 			}
 		}
@@ -911,6 +932,7 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 		ShareID:    probed.ShareID,
 		UK:         probed.UK,
 		Status:     "scanning",
+		BDCLND:     probed.Extra["bdclnd"],
 		TotalFiles: 0,
 		TotalSize:  0,
 		NextOffset: 0,
@@ -943,20 +965,23 @@ func (s *server) getBaiduScan(w http.ResponseWriter, r *http.Request) {
 	chunk := make([]listedBaiduFile, end-offset)
 	copy(chunk, scan.files[offset:end])
 	resp := scanBaiduResponse{
-		SessionID:   scan.id,
-		Provider:    scan.provider,
-		RootName:    scan.rootName,
-		ShareID:     scan.shareID,
-		UK:          scan.uk,
-		Status:      scan.status,
-		Error:       scan.errMsg,
-		TotalFiles:  total,
-		TotalSize:   scan.totalSize,
-		NextOffset:  end,
-		Files:       chunk,
-		NeedCaptcha: scan.needCaptcha,
-		VcodeStr:    scan.vcodeStr,
-		CaptchaImg:  scan.captchaImg,
+		SessionID:    scan.id,
+		Provider:     scan.provider,
+		RootName:     scan.rootName,
+		ShareID:      scan.shareID,
+		UK:           scan.uk,
+		Status:       scan.status,
+		Error:        scan.errMsg,
+		TotalFiles:   total,
+		TotalSize:    scan.totalSize,
+		NextOffset:   end,
+		Files:        chunk,
+		NeedCaptcha:  scan.needCaptcha,
+		VcodeStr:     scan.vcodeStr,
+		CaptchaImg:   scan.captchaImg,
+		CaptchaKind:  scan.captchaKind,
+		CaptchaStage: scan.captchaStage,
+		BDCLND:       scan.bdclnd,
 	}
 	scan.mu.Unlock()
 	writeJSON(w, http.StatusOK, resp)
@@ -1124,6 +1149,9 @@ func (s *server) resolveNetdisk(w http.ResponseWriter, r *http.Request, defaultP
 	if input.VcodeStr != nil {
 		req.VcodeStr = *input.VcodeStr
 	}
+	if input.CaptchaKind != nil {
+		req.CaptchaKind = *input.CaptchaKind
+	}
 
 	var files []core.ResolvedFile
 	var err error
@@ -1167,6 +1195,9 @@ func (s *server) resolveNetdisk(w http.ResponseWriter, r *http.Request, defaultP
 			if input.VcodeStr != nil {
 				sess.Extra["vcode_str"] = *input.VcodeStr
 			}
+			if input.CaptchaKind != nil {
+				sess.Extra["captcha_kind"] = *input.CaptchaKind
+			}
 		}
 		if sess != nil {
 			// 用枚举阶段已缓存的 dlink / rel_path 补充目标项。
@@ -1200,6 +1231,21 @@ func (s *server) resolveNetdisk(w http.ResponseWriter, r *http.Request, defaultP
 				meta["uk"] = strings.TrimSpace(*input.UK)
 			}
 			sess, err = sp.PrepareSession(r.Context(), req, *input.Cookies, core.DefaultUA(), meta)
+			if err == nil && sess != nil {
+				if input.SessionID != nil && strings.TrimSpace(*input.SessionID) != "" {
+					// 新建的会话带着 verify 换来的 randsk cookie：缓存复用，
+					// 本 daemon 生命周期内后续 resolve 直接命中，不再重复 verify。
+					s.storeBaiduSessionWithID(*input.SessionID, sess)
+				}
+				if sess.Extra != nil {
+					if bd := strings.TrimSpace(sess.Extra["bdclnd"]); bd != "" {
+						// verify 换来的新鲜 randsk 透出给上层持久化进凭据库，
+						// 跨重启后凭据 Cookie 自带 BDCLND，verify 整体跳过。
+						w.Header().Set("X-Baidu-Bdclnd", bd)
+						core.Logf("resolve 透出 bdclnd（randsk 已更新，等待上层持久化）")
+					}
+				}
+			}
 		}
 
 		if err == nil {
@@ -1235,7 +1281,7 @@ func (s *server) resolveNetdisk(w http.ResponseWriter, r *http.Request, defaultP
 	}
 
 	if err != nil {
-		if writeCaptchaChallenge(w, err, req.ShareURL, *input.Cookies) {
+		if writeCaptchaChallenge(w, err, req.ShareURL, *input.Cookies, core.CaptchaStageResolve) {
 			return
 		}
 		writeText(w, http.StatusBadGateway, err.Error())
@@ -1258,6 +1304,45 @@ func (s *server) resolveNetdisk(w http.ResponseWriter, r *http.Request, defaultP
 		out = append(out, rf)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// refreshNetdiskCaptcha 为前端"点击刷新验证码"重新取码：百度每次取码都会废弃
+// 上一个 vcode，返回的新材料由上层覆盖任务上的旧值。两种 kind（share_verify /
+// sharedownload）对应两套不互通的取码接口，由 provider 内部按 kind 分发。
+func (s *server) refreshNetdiskCaptcha(w http.ResponseWriter, r *http.Request, defaultProvider string) {
+	body, ok := readBody(w, r, 64*1024)
+	if !ok {
+		return
+	}
+	var input resolveBaiduInput
+	if json.Unmarshal(body, &input) != nil || input.ShareURL == nil || input.Cookies == nil {
+		writeText(w, http.StatusBadRequest, "请求 JSON 无效")
+		return
+	}
+	provider, _, ok := resolveProviderForInput(input, defaultProvider)
+	if !ok {
+		writeText(w, http.StatusBadGateway, "不支持的网盘分享链接")
+		return
+	}
+	rp, ok := provider.(core.ShareCaptchaRefresher)
+	if !ok {
+		writeText(w, http.StatusBadGateway, "该网盘不支持刷新验证码")
+		return
+	}
+	kind := ""
+	if input.CaptchaKind != nil {
+		kind = *input.CaptchaKind
+	}
+	vcodeStr, imgURL, err := rp.RefreshCaptcha(r.Context(), kind, *input.ShareURL, *input.Cookies, core.DefaultUA())
+	if err != nil {
+		writeText(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	resp := captchaResponse{NeedCaptcha: true, VcodeStr: vcodeStr, CaptchaKind: kind}
+	if img := fetchImageDataURL(imgURL, core.MergedShareCookies(*input.ShareURL, *input.Cookies)); img != "" {
+		resp.CaptchaImg = img
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // cleanupNetdisk 供上层服务在转存兜底批次下载完成后清理网盘临时文件。

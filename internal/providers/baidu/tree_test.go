@@ -116,3 +116,50 @@ func TestBaiduDirectURLRuleRegistered(t *testing.T) {
 		t.Fatalf("MatchDirectURLRule mismatch: ok=%v ua=%q part=%d", ok, ua, part)
 	}
 }
+
+func TestBaiduShareAccessPrefersCookieBDCLNDOverExtractionCode(t *testing.T) {
+	extractionCode := "x1y2"
+	cookies := "BDUSS=secret; BDCLND=ZnJlc2g%3D; STOKEN=token"
+	sekey, pwd, fromBDCLND := baiduShareAccess(cookies, "https://pan.baidu.com/s/1abc", &extractionCode)
+	if sekey != "ZnJlc2g=" || pwd != "x1y2" || !fromBDCLND {
+		t.Fatalf("got sekey=%q pwd=%q fromBDCLND=%v", sekey, pwd, fromBDCLND)
+	}
+
+	sekey, pwd, fromBDCLND = baiduShareAccess("BDUSS=secret", shareURL, nil)
+	if sekey != "" || pwd != "xxxx" || fromBDCLND {
+		t.Fatalf("got sekey=%q pwd=%q fromBDCLND=%v", sekey, pwd, fromBDCLND)
+	}
+}
+
+func TestBaiduVerifyAnswersRouteByCaptchaKind(t *testing.T) {
+	req := core.NetdiskRequest{Vcode: "ABCD", VcodeStr: "challenge", CaptchaKind: core.CaptchaKindShareDownload}
+	if vcode, vcodeStr := baiduVerifyAnswers(req); vcode != "" || vcodeStr != "" {
+		t.Fatalf("sharedownload captcha leaked into share/verify: %q %q", vcode, vcodeStr)
+	}
+	baiduClearConsumedVerifyAnswer(&req)
+	if req.Vcode != "ABCD" || req.VcodeStr != "challenge" {
+		t.Fatalf("sharedownload captcha was cleared: %+v", req)
+	}
+
+	req.CaptchaKind = core.CaptchaKindShareVerify
+	if vcode, vcodeStr := baiduVerifyAnswers(req); vcode != "ABCD" || vcodeStr != "challenge" {
+		t.Fatalf("share/verify captcha not routed: %q %q", vcode, vcodeStr)
+	}
+	baiduClearConsumedVerifyAnswer(&req)
+	if req.Vcode != "" || req.VcodeStr != "" {
+		t.Fatalf("consumed share/verify captcha not cleared: %+v", req)
+	}
+}
+
+func TestBaiduShareAccessErrorOnlyMatchesCredentialFailures(t *testing.T) {
+	for _, errno := range []int64{-9, -12, -33, 105} {
+		if !isBaiduShareAccessError(BaiduErrnoError(errno)) {
+			t.Errorf("errno %d should trigger BDCLND refresh", errno)
+		}
+	}
+	for _, errno := range []int64{-6, -20, -62, 2} {
+		if isBaiduShareAccessError(BaiduErrnoError(errno)) {
+			t.Errorf("errno %d should not trigger BDCLND refresh", errno)
+		}
+	}
+}
