@@ -3,24 +3,16 @@ package baidu
 // 百度网盘分享解析（core.ShareProvider 插件）。
 //
 // 协议链路：
-//  1. GET /share/tplconfig?surl=<完整id>&fields=sign,timestamp&view_mode=1
-//     → 新鲜的 sign + timestamp（无需登录态）；
-//  2. GET /share/list?shorturl=<去掉首字符>&root=1&page=1&num=100&…
+//  1. 验证提取码后 GET /share/list?shorturl=<去掉首字符>&root=1&page=1&num=100&…
 //     → share_id、uk、文件列表（fs_id/server_filename/size/isdir）；
-//     注意百度的不一致：tplconfig 用完整 id，share/list 的 shorturl 要去掉开头的 `1`；
+//  2. 需要换链时 GET /share/tplconfig?surl=<完整id>&fields=sign,timestamp&view_mode=1
+//     → sharedownload 使用的 sign + timestamp；
 //  3. POST /api/sharedownload?…&sign=&timestamp=，表单
 //     encrypt=0&type=nolimit&product=share&timestamp=&uk=&primaryid=<share_id>&fid_list=[…]
 //     （带提取码的分享再带 extra={"sekey":<BDCLND 解码>}）。
-//  4. 已登录时转存到网盘 /QuickGet/tmp/<随机id>，再用 PCS
-//     GET https://pcs.baidu.com/rest/2.0/pcs/file?app_id=…&method=download&path=<网盘路径>
-//     + BDUSS Cookie + 安卓 UA → 302 到 *.baidupcs.com/file/…?bkt=… 真实直链。
-//  5. 真实直链交给 HTTP 引擎，用安卓客户端 UA 下载，不带 Cookie。
+//  4. 将直链交给 HTTP 引擎，按直链域名设置下载参数。
 //
-// 逆向增强（可选，私有 submodule）：注册 BaiduReverse 后第 3 步改用 encrypt=1，
-// 服务端返回加密 list，由私有实现在本地解密后直接获取 dlink，无需转存。
-//
-// 隐私与加速：真实直链的 bkt 签名已含账号权益（SVIP 满速等），下载不再带 Cookie，
-// 避免 BDUSS 流向 CDN 域。BDUSS 只用于上面 2、3、4 步网盘/PCS 域内调用。
+// 注册 BaiduReverse 后使用 encrypt=1，并在本地解析加密的 list。
 
 import (
 	"bytes"
@@ -52,7 +44,7 @@ const (
 	baiduErrnoNeedVcode = -20
 	// baiduErrnoNeedVerify：share/verify 触发风控验证（网页版此时弹验证码框）。
 	baiduErrnoNeedVerify = -62
-	// baiduSaveDir 是转存目录。网页 sharedownload 现在常回密文，登录态改走这条换链。
+	// baiduSaveDir 用于识别旧版留下的转存目录。
 	baiduSaveDir = "/QuickGet"
 	// baiduCleanupUA 是清理转存文件时用的浏览器 UA。
 	baiduCleanupUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 Edg/151.0.0.0"
@@ -133,7 +125,7 @@ var (
 	baiduReverse   BaiduReverse
 )
 
-// RegisterBaiduReverse 由私有模块在 init 里调用；未注册时回退到转存 + PCS download 方案。
+// RegisterBaiduReverse 由可选模块在 init 里调用。
 func RegisterBaiduReverse(r BaiduReverse) {
 	baiduReverseMu.Lock()
 	baiduReverse = r
@@ -178,7 +170,7 @@ func (Baidu) PrepareSession(ctx context.Context, req core.NetdiskRequest, cookie
 // RefreshCaptcha 为"点击刷新验证码"重新取码：sharedownload 挑战走 prod=pan，
 // 提取码 verify 挑战走 prod=share（两套子系统不互通，取错答案永远过不了）。
 func (Baidu) RefreshCaptcha(ctx context.Context, kind, shareURL, cookies, ua string) (string, string, error) {
-	client, err := core.NewHTTPClient(ua, "")
+	client, err := core.NewAPIHTTPClient(ua, "")
 	if err != nil {
 		return "", "", err
 	}
@@ -268,6 +260,54 @@ func baiduCookieHeader(h http.Header, cookies string) http.Header {
 	}
 	h.Set("Cookie", cookies)
 	return h
+}
+
+func baiduCookieNamed(cookies, name string) bool {
+	for _, pair := range strings.Split(cookies, ";") {
+		key, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if ok && key == name && strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeBaiduJarCookies(base string, jar []*http.Cookie) string {
+	if len(jar) == 0 {
+		return base
+	}
+	jarValues := make(map[string]string, len(jar))
+	for _, c := range jar {
+		if c != nil && c.Name != "" && c.Value != "" {
+			jarValues[c.Name] = c.Value
+		}
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, part := range strings.Split(base, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, _, _ := strings.Cut(part, "=")
+		if value, ok := jarValues[name]; ok {
+			part = name + "=" + value
+		}
+		seen[name] = true
+		out = append(out, part)
+	}
+	for _, c := range jar {
+		if c == nil || c.Name == "" || c.Value == "" || seen[c.Name] {
+			continue
+		}
+		seen[c.Name] = true
+		out = append(out, c.Name+"="+c.Value)
+	}
+	return strings.Join(out, "; ")
+}
+
+func (s baiduSession) mergedCookies(rawURL, referer, cookies string) string {
+	return mergeBaiduJarCookies(core.MergedShareCookies(referer, cookies), s.client.Cookies(rawURL))
 }
 
 // IsBaiduShareURL 判断是否是能处理的分享链接。
@@ -370,14 +410,14 @@ func (s baiduSession) getRawCtx(ctx context.Context, u, referer, cookies string)
 		"X-Requested-With": {"XMLHttpRequest"},
 		"Accept":           {"application/json, text/plain, */*"},
 	}
-	resp, err := s.client.Do(core.Request{Ctx: ctx, URL: u, Header: baiduCookieHeader(h, core.MergedShareCookies(referer, cookies)), Timeout: 20 * time.Second})
+	resp, err := s.client.Do(core.Request{Ctx: ctx, URL: u, Header: baiduCookieHeader(h, s.mergedCookies(u, referer, cookies)), Timeout: 20 * time.Second})
 	if err != nil {
-		return "", fmt.Errorf("请求失败：%v", err)
+		return "", fmt.Errorf("请求失败：%w", err)
 	}
 	core.AbsorbShareCookies(referer, resp.Cookies())
 	text, err := resp.Text()
 	if err != nil {
-		return "", fmt.Errorf("读取响应失败：%v", err)
+		return "", fmt.Errorf("读取响应失败：%w", err)
 	}
 	if !isSuccess(resp.StatusCode) {
 		return "", fmt.Errorf("百度网盘返回 HTTP %s", resp.Status)
@@ -389,6 +429,8 @@ func (s baiduSession) getJSON(u, referer, cookies string) (map[string]any, error
 	return s.getJSONCtx(context.Background(), u, referer, cookies)
 }
 
+var errBaiduNonJSON = errors.New("百度网盘返回了非 JSON 响应")
+
 func (s baiduSession) getJSONCtx(ctx context.Context, u, referer, cookies string) (map[string]any, error) {
 	text, err := s.getRawCtx(ctx, u, referer, cookies)
 	if err != nil {
@@ -396,7 +438,7 @@ func (s baiduSession) getJSONCtx(ctx context.Context, u, referer, cookies string
 	}
 	v, err := decodeJSON(text)
 	if err != nil {
-		return nil, fmt.Errorf("百度网盘返回了非 JSON 响应：%s", core.TruncateHead(text, 200))
+		return nil, errBaiduNonJSON
 	}
 	return v, nil
 }
@@ -407,7 +449,7 @@ func (s baiduSession) fetchHTML(u, cookies string) (string, bool) {
 
 func (s baiduSession) fetchHTMLCtx(ctx context.Context, u, cookies string) (string, bool) {
 	h := http.Header{"Accept": {"text/html,application/xhtml+xml"}}
-	resp, err := s.client.Do(core.Request{Ctx: ctx, URL: u, Header: baiduCookieHeader(h, core.MergedShareCookies(u, cookies)), Timeout: 20 * time.Second})
+	resp, err := s.client.Do(core.Request{Ctx: ctx, URL: u, Header: baiduCookieHeader(h, s.mergedCookies(u, u, cookies)), Timeout: 20 * time.Second})
 	if err != nil {
 		return "", false
 	}
@@ -430,14 +472,14 @@ func (s baiduSession) postFormCtx(ctx context.Context, u, referer, cookies, body
 		"X-Requested-With": {"XMLHttpRequest"},
 		"Content-Type":     {"application/x-www-form-urlencoded"},
 	}
-	resp, err := s.client.Do(core.Request{Ctx: ctx, Method: http.MethodPost, URL: u, Header: baiduCookieHeader(h, core.MergedShareCookies(referer, cookies)), Body: body, Timeout: 30 * time.Second})
+	resp, err := s.client.Do(core.Request{Ctx: ctx, Method: http.MethodPost, URL: u, Header: baiduCookieHeader(h, s.mergedCookies(u, referer, cookies)), Body: body, Timeout: 30 * time.Second})
 	if err != nil {
-		return 0, "", fmt.Errorf("请求失败：%v", err)
+		return 0, "", fmt.Errorf("请求失败：%w", err)
 	}
 	core.AbsorbShareCookies(referer, resp.Cookies())
 	text, err := resp.Text()
 	if err != nil {
-		return 0, "", fmt.Errorf("读取响应失败：%v", err)
+		return 0, "", fmt.Errorf("读取响应失败：%w", err)
 	}
 	return resp.StatusCode, text, nil
 }
@@ -643,7 +685,7 @@ func (s baiduSession) fetchBdstoken(referer, cookies string) string {
 
 func BaiduErrnoError(errno int64) error { return errors.New(BaiduErrnoMessage(errno)) }
 
-// ParseTplconfig 解析第 1 步：新鲜的 sign + timestamp。
+// ParseTplconfig 读取网页签名接口返回的 sign 和 timestamp。
 func ParseTplconfig(v map[string]any) (sign, ts string, err error) {
 	errno, err := BaiduErrnoOf(v)
 	if err != nil {
@@ -652,9 +694,12 @@ func ParseTplconfig(v map[string]any) (sign, ts string, err error) {
 	if errno != 0 {
 		return "", "", BaiduErrnoError(errno)
 	}
-	data, ok := v["data"].(map[string]any)
+	data, ok := v["result"].(map[string]any)
 	if !ok {
-		return "", "", errors.New("tplconfig 缺少 data 字段")
+		data, ok = v["data"].(map[string]any)
+	}
+	if !ok {
+		return "", "", errors.New("tplconfig 缺少 result/data 字段")
 	}
 	ts, ok = JSONAsString(data["timestamp"])
 	if !ok {
@@ -773,6 +818,9 @@ func LogidFromCookies(cookies string) (string, bool) {
 	v, ok := cookieNamed(cookies, "BAIDUID")
 	if !ok {
 		return "", false
+	}
+	if decoded, err := url.PathUnescape(v); err == nil {
+		v = decoded
 	}
 	return base64.StdEncoding.EncodeToString([]byte(v)), true
 }
@@ -1021,105 +1069,6 @@ func BaiduFallbackName(dlink string) string {
 	return core.PercentDecodeLossy(path)
 }
 
-type transferred struct {
-	fromFsID, toFsID, toPath string
-}
-
-func jsonArrays(v map[string]any, keys ...string) [][]any {
-	var out [][]any
-	for _, k := range keys {
-		var raw any
-		if k == "extra.list" {
-			if extra, ok := v["extra"].(map[string]any); ok {
-				raw = extra["list"]
-			}
-		} else {
-			raw = v[k]
-		}
-		if arr, ok := raw.([]any); ok {
-			out = append(out, arr)
-		}
-	}
-	return out
-}
-
-// parseTransferDest 解析转存响应：extra.list / info / list 三种形态都见过。
-func parseTransferDest(v map[string]any) ([]transferred, error) {
-	errno, err := BaiduErrnoOf(v)
-	if err != nil {
-		return nil, err
-	}
-	if errno != 0 {
-		return nil, baiduErrnoErrorShow(v, errno)
-	}
-	var out []transferred
-	for _, arr := range jsonArrays(v, "extra.list", "info", "list") {
-		for _, raw := range arr {
-			item, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			// info[] 里常见的是分享侧 fsid/path，不能拿去换自己网盘的直链。
-			toFs, _ := JSONAsString(item["to_fs_id"])
-			toPath, _ := item["to"].(string)
-			if toFs == "" && toPath == "" {
-				continue
-			}
-			from, _ := JSONAsString(item["from_fs_id"])
-			out = append(out, transferred{fromFsID: from, toFsID: toFs, toPath: toPath})
-		}
-		if len(out) > 0 {
-			break
-		}
-	}
-	if len(out) == 0 {
-		return nil, errors.New("转存成功但响应里没有文件 id")
-	}
-	return out, nil
-}
-
-// parseOwnDlinks 解析自己网盘的 filemetas / download 响应。
-func parseOwnDlinks(v map[string]any) ([]core.ResolvedFile, error) {
-	errno, err := BaiduErrnoOf(v)
-	if err != nil {
-		return nil, err
-	}
-	if errno != 0 {
-		return nil, baiduErrnoErrorShow(v, errno)
-	}
-	var out []core.ResolvedFile
-	for _, arr := range jsonArrays(v, "info", "dlink", "list") {
-		for _, raw := range arr {
-			item, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			dlink, _ := item["dlink"].(string)
-			if dlink == "" {
-				continue
-			}
-			dlink = strings.ReplaceAll(dlink, "&amp;", "&")
-			name, _ := item["server_filename"].(string)
-			if name == "" {
-				name, _ = item["filename"].(string)
-			}
-			if name == "" {
-				if p, ok := item["path"].(string); ok {
-					name = p[strings.LastIndexByte(p, '/')+1:]
-				}
-			}
-			if name == "" {
-				name = BaiduFallbackName(dlink)
-			}
-			out = append(out, core.ResolvedFile{Dlink: dlink, Filename: name, Size: jsonUint(item["size"])})
-		}
-		if len(out) > 0 {
-			break
-		}
-	}
-	return out, nil
-}
-
 func queryWithToken(base, bdstoken string) string {
 	if t := strings.TrimSpace(bdstoken); t != "" {
 		return base + "&bdstoken=" + BaiduEnc(t)
@@ -1128,195 +1077,6 @@ func queryWithToken(base, bdstoken string) string {
 }
 
 // ensureSaveDir 在网盘创建目录（已存在则视为成功）。path 须是绝对路径。
-func (s baiduSession) ensureSaveDir(referer, cookies, bdstoken, path string) error {
-	u := queryWithToken(baiduHost+"/api/create?a=commit&channel=chunlei&clienttype=0&web=1&app_id="+baiduAppID, bdstoken)
-	v, err := s.postJSON(u, referer, cookies, "path="+BaiduEnc(path)+"&isdir=1&block_list=%5B%5D")
-	if err != nil {
-		return err
-	}
-	errno, err := BaiduErrnoOf(v)
-	if err != nil {
-		errno = -1
-	}
-	// 0 成功；-8 / 31061 目录已在。
-	if errno == 0 || errno == -8 || errno == 31061 {
-		return nil
-	}
-	return BaiduErrnoError(errno)
-}
-
-// shortID 生成 8 字符短 id，用于转存临时子目录名。
-func shortID() string {
-	return fmt.Sprintf("%08x", uint64(time.Now().UnixNano())&0xFFFFFFFF)
-}
-
-func (s baiduSession) dlinkViaTransfer(referer, cookies, bdstoken, uk, shareID string, fids []string, sekey string, sizes map[string]uint64) ([]core.ResolvedFile, error) {
-	if err := s.ensureSaveDir(referer, cookies, bdstoken, baiduSaveDir); err != nil {
-		return nil, err
-	}
-	tmpParent := baiduSaveDir + "/tmp"
-	if err := s.ensureSaveDir(referer, cookies, bdstoken, tmpParent); err != nil {
-		return nil, err
-	}
-	// 每次转存用唯一子目录，避免同名文件冲突，也便于下载后清理。百度网盘不允许以点号
-	// 开头的目录名（如 .tmp），否则会自动退化在根目录创建 QuickGet_日期 文件夹。
-	tmpDir := tmpParent + "/" + shortID()
-	if err := s.ensureSaveDir(referer, cookies, bdstoken, tmpDir); err != nil {
-		return nil, err
-	}
-	// 后续任意一步失败都不会创建下载任务；为避免在网盘遗留孤儿临时目录，
-	// 仅在成功返回直链时保留副本，其余退出路径自动清理 tmpDir。
-	keepCopies := false
-	defer func() {
-		if !keepCopies {
-			if err := BaiduDeleteFiles(cookies, []string{tmpDir}); err != nil {
-				logf("百度转存失败后的临时目录清理失败：%v", err)
-			}
-		}
-	}()
-	body := fmt.Sprintf("fsidlist=%%5B%s%%5D&path=%s", strings.Join(fids, ","), BaiduEnc(tmpDir))
-	lastErr := errors.New("转存失败")
-	var dest []transferred
-	for _, async := range []string{"0", "1"} {
-		q := fmt.Sprintf("shareid=%s&from=%s&ondup=newcopy&async=%s&channel=chunlei&clienttype=0&web=1&app_id=%s", BaiduEnc(shareID), BaiduEnc(uk), async, baiduAppID)
-		if t := strings.TrimSpace(bdstoken); t != "" {
-			q += "&bdstoken=" + BaiduEnc(t)
-		}
-		if sk := strings.TrimSpace(sekey); sk != "" {
-			q += "&sekey=" + BaiduEnc(sk)
-		}
-		v, err := s.postJSON(baiduHost+"/share/transfer?"+q, referer, cookies, body)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		logf("百度转存 async=%s：%s", async, core.TruncateHead(jsonText(v), 400))
-		if d, err := parseTransferDest(v); err == nil {
-			dest = d
-			break
-		} else {
-			lastErr = err
-		}
-	}
-	if dest == nil {
-		return nil, lastErr
-	}
-
-	var paths, fsids []string
-	var items []pcsItem
-	for _, d := range dest {
-		if d.toPath != "" {
-			paths = append(paths, d.toPath)
-			// 用分享侧 from_fs_id 查回 size（转存响应本身不带 size）。
-			items = append(items, pcsItem{fsID: d.fromFsID, path: d.toPath, size: sizes[d.fromFsID]})
-		}
-		if d.toFsID != "" {
-			fsids = append(fsids, d.toFsID)
-		}
-	}
-	// 优先走 PCS download：BDUSS + 安卓 UA → 302 真实直链（*.baidupcs.com?bkt=…）。
-	// 网页通道 filemetas 拿到的 dlink 下载时 CDN 回 31362 sign error（缺 access_token
-	// 身份），只有 PCS file?method=download 用 BDUSS 走 302 出来的 bkt 直链能下。
-	if len(items) > 0 {
-		files, err := pcsDownloadLink(cookies, items)
-		switch {
-		case err != nil:
-			logf("百度 PCS download 失败：%v，回退 filemetas", err)
-		case len(files) > 0:
-			keepCopies = true
-			return files, nil
-		default:
-			logf("百度 PCS download 返回空，回退 filemetas")
-		}
-	}
-
-	// 回退：网页通道 filemetas 换 dlink（可能 sign error，但保留作兜底）。
-	metaURL := queryWithToken(baiduHost+"/api/filemetas?dlink=1&channel=chunlei&clienttype=0&web=1&app_id="+baiduAppID, bdstoken)
-	var metaBody string
-	switch {
-	case len(fsids) > 0:
-		metaBody = "fsids=%5B" + strings.Join(fsids, ",") + "%5D"
-	case len(paths) > 0:
-		metaBody = "target=" + BaiduEnc(jsonText(paths))
-	default:
-		return nil, errors.New("转存响应缺少目标文件")
-	}
-	meta, err := s.postJSON(metaURL, referer, cookies, metaBody)
-	if err != nil {
-		return nil, err
-	}
-	logf("百度 filemetas：%s", core.TruncateHead(jsonText(meta), 400))
-	files, err := parseOwnDlinks(meta)
-	if err != nil {
-		return nil, err
-	}
-	if len(files) == 0 && len(fsids) > 0 {
-		// filemetas 没给 dlink 时再试一次自己网盘的 download 接口。
-		dlURL := queryWithToken(baiduHost+"/api/download?channel=chunlei&clienttype=0&web=1&app_id="+baiduAppID, bdstoken)
-		dl, err := s.postJSON(dlURL, referer, cookies, "fidlist=%5B"+strings.Join(fsids, ",")+"%5D&type=dlink")
-		if err != nil {
-			return nil, err
-		}
-		dlFiles, err := parseOwnDlinks(dl)
-		if err != nil {
-			return nil, err
-		}
-		if len(dlFiles) > 0 {
-			keepCopies = true
-		}
-		return dlFiles, nil
-	}
-	if len(files) == 0 {
-		return nil, errors.New("转存成功但没拿到直链")
-	}
-	keepCopies = true
-	return files, nil
-}
-
-type pcsItem struct {
-	fsID string
-	path string
-	size uint64
-}
-
-// pcsDownloadLink 用 PCS file?method=download 换真实直链。
-//
-// 用 BDUSS Cookie + 安卓客户端 UA 请求，服务端回 302，Location 即
-// *.baidupcs.com/file/…?bkt=… 真实直链。该直链只需安卓 UA 即可下载，不带 Cookie
-// （bkt 签名已含身份）。这是 BaiduPCS-Go 的下载方式，无需 OAuth access_token。
-func pcsDownloadLink(cookies string, items []pcsItem) ([]core.ResolvedFile, error) {
-	client, err := core.NewHTTPClientNoRedirect(BaiduPCSUA, "")
-	if err != nil {
-		return nil, fmt.Errorf("构建 PCS client 失败：%v", err)
-	}
-	var out []core.ResolvedFile
-	for _, it := range items {
-		u := "https://pcs.baidu.com/rest/2.0/pcs/file?app_id=" + baiduAppID + "&method=download&path=" + BaiduEnc(it.path)
-		resp, err := client.Do(core.Request{URL: u, Header: attachCookieHeader(cookies), Timeout: 30 * time.Second})
-		if err != nil {
-			return nil, fmt.Errorf("PCS download 请求失败：%v", err)
-		}
-		if resp.StatusCode != http.StatusFound {
-			body, _ := resp.Text()
-			return nil, fmt.Errorf("PCS download 返回 %s：%s", resp.Status, core.TruncateHead(body, 200))
-		}
-		loc := resp.Header.Get("Location")
-		resp.Close()
-		if loc == "" {
-			return nil, errors.New("PCS download 返回 302 但缺 Location")
-		}
-		logf("百度 PCS download 302：%s", core.TruncateHead(loc, 160))
-		name := it.path[strings.LastIndexByte(it.path, '/')+1:]
-		if name != "" {
-			name = core.PercentDecodeLossy(name)
-		} else {
-			name = BaiduFallbackName(loc)
-		}
-		out = append(out, core.ResolvedFile{Dlink: loc, Filename: name, Size: it.size, TransferPath: it.path, FsID: it.fsID, ExpiresAt: time.Now().Unix() + baiduDlinkValidSecs})
-	}
-	return out, nil
-}
-
 // BaiduDeleteFiles 删除网盘里的文件/目录，用于下载完成后清理转存的临时文件。
 // 失败会返回错误，让调用方保留任务里的清理信息并在下次启动时重试。
 func BaiduDeleteFiles(cookies string, paths []string) error {
@@ -1324,7 +1084,7 @@ func BaiduDeleteFiles(cookies string, paths []string) error {
 		return nil
 	}
 	trimmed := SelectBaiduCookies(cookies)
-	client, err := core.NewHTTPClient(baiduCleanupUA, "")
+	client, err := core.NewAPIHTTPClient(baiduCleanupUA, "")
 	if err != nil {
 		logf("百度清理：构建 client 失败：%v", err)
 		return fmt.Errorf("构建 client 失败：%v", err)
@@ -1421,7 +1181,7 @@ func BaiduCheckLogin(cookies, ua string) (core.AccountInfo, error) {
 	if !HasBDUSS(cookies) {
 		return core.AccountInfo{Speed: core.SpeedThrottled}, nil
 	}
-	client, err := core.NewHTTPClient(ua, "")
+	client, err := core.NewAPIHTTPClient(ua, "")
 	if err != nil {
 		return core.AccountInfo{}, err
 	}
@@ -1433,11 +1193,11 @@ func BaiduCheckLogin(cookies, ua string) (core.AccountInfo, error) {
 		Timeout: 15 * time.Second,
 	})
 	if err != nil {
-		return core.AccountInfo{}, fmt.Errorf("请求失败：%v", err)
+		return core.AccountInfo{}, fmt.Errorf("请求失败：%w", err)
 	}
 	text, err := resp.Text()
 	if err != nil {
-		return core.AccountInfo{}, fmt.Errorf("读取响应失败：%v", err)
+		return core.AccountInfo{}, fmt.Errorf("读取响应失败：%w", err)
 	}
 	if !isSuccess(resp.StatusCode) {
 		return core.AccountInfo{}, fmt.Errorf("百度网盘返回 HTTP %s", resp.Status)

@@ -343,7 +343,9 @@ func (s *Shell) renderTaskInspector(c *ui.Context, t core.Task, a ShellActions) 
 
 	waitingBT := t.Protocol == core.ProtocolMagnet && len(t.Files) == 0 && t.Status.IsOpen()
 	var files []core.TaskFile
-	if !waitingBT {
+	if t.Protocol == core.ProtocolNetdisk {
+		files = t.Files
+	} else if !waitingBT {
 		files = t.DisplayFiles()
 	}
 	isMultiFile := len(files) > 1 || t.Protocol == core.ProtocolMagnet || t.Protocol == core.ProtocolNetdisk
@@ -475,6 +477,9 @@ func (s *Shell) renderTaskInspector(c *ui.Context, t core.Task, a ShellActions) 
 					filesTitle := TrDetailFiles(lang, totalFilesCount)
 					if t.Netdisk != nil && t.Netdisk.TotalFiles > 0 {
 						filesTitle = fmt.Sprintf("%s (%s %d/%d)", filesTitle, pick(lang, "已完成", "done"), t.Netdisk.CompletedFiles, t.Netdisk.TotalFiles)
+						if t.Netdisk.FailedFiles > 0 {
+							filesTitle += fmt.Sprintf(" · %d %s", t.Netdisk.FailedFiles, pick(lang, "失败", "failed"))
+						}
 					}
 					ui.Text(c, filesTitle).FontSize(12).FontWeight(600).TextColor(mutedColor)
 					const maxVisibleFiles = 100
@@ -490,11 +495,19 @@ func (s *Shell) renderTaskInspector(c *ui.Context, t core.Task, a ShellActions) 
 								if f.Size > 0 {
 									sizeTxt = core.FmtSize(f.Size)
 								}
-								fBtn := ui.ButtonBase(c.Key(fmt.Sprintf("inspector-file-%s-%d", id, i))).FillWidth().Padding(3, 8).Radius(6).Background(surfLow).Justify(ui.SpaceBetween).Cursor(ui.CursorPointer)
+								key := fmt.Sprintf("inspector-file-%s-%d", id, i)
+								if t.Protocol == core.ProtocolNetdisk {
+									key = "inspector-file-" + id + "-" + filePath
+								}
+								fBtn := ui.ButtonBase(c.Key(key)).FillWidth().Padding(3, 8).Radius(6).Background(surfLow).Justify(ui.SpaceBetween).Cursor(ui.CursorPointer)
 								if fBtn.Hovered() {
 									fBtn.Background(surfColor)
 								}
 								fBtn.Children(func() {
+									if t.Protocol == core.ProtocolNetdisk {
+										renderNetdiskFileProgress(c, lang, t.Status, f)
+										return
+									}
 									ui.Text(c, filePath).Grow(1).MinWidth(0).FontSize(12).TextColor(textColor).SingleLine()
 									if sizeTxt != "" {
 										ui.Text(c, sizeTxt).Shrink(0).FontSize(12).TextColor(mutedColor)
@@ -506,8 +519,8 @@ func (s *Shell) renderTaskInspector(c *ui.Context, t core.Task, a ShellActions) 
 							}
 							if totalFilesCount > len(shown) {
 								ui.Text(c, pick(lang,
-									fmt.Sprintf("已展示前 %d 项（共 %d 个文件），点击「定位」查看完整目录", len(shown), totalFilesCount),
-									fmt.Sprintf("Showing first %d of %d files — click Reveal for full folder", len(shown), totalFilesCount),
+									fmt.Sprintf("显示 %d 个文件，共 %d 个", len(shown), totalFilesCount),
+									fmt.Sprintf("Showing %d of %d files", len(shown), totalFilesCount),
 								)).FontSize(11).TextColor(mutedColor).Padding(4, 8)
 							}
 						})
@@ -515,6 +528,49 @@ func (s *Shell) renderTaskInspector(c *ui.Context, t core.Task, a ShellActions) 
 				}
 			})
 		})
+	})
+}
+
+func renderNetdiskFileProgress(c *ui.Context, lang Language, taskStatus core.TaskStatus, file core.TaskFile) {
+	label, color := pick(lang, "待下载", "Pending"), mutedColor
+	switch file.Status {
+	case "downloading":
+		label, color = TrStatusLabel(lang, core.StatusDownloading), primaryColor
+		if taskStatus == core.StatusPaused {
+			label, color = TrStatusLabel(lang, core.StatusPaused), cautionColor
+		}
+	case "completed":
+		label, color = TrStatusLabel(lang, core.StatusCompleted), okColor
+	case "failed":
+		label, color = TrStatusLabel(lang, core.StatusFailed), errorColor
+	case "pending":
+		if file.Downloaded > 0 && taskStatus == core.StatusPaused {
+			label, color = TrStatusLabel(lang, core.StatusPaused), cautionColor
+		}
+	default:
+		if taskStatus == core.StatusCompleted {
+			label, color = TrStatusLabel(lang, core.StatusCompleted), okColor
+			file.Downloaded = max(file.Downloaded, file.Size)
+		} else {
+			label = pick(lang, "状态未知", "Status unknown")
+		}
+	}
+	bytes := core.FmtSize(file.Downloaded)
+	if file.Size > 0 {
+		bytes += " / " + core.FmtSize(file.Size)
+	}
+	ui.Column(c).FillWidth().Gap(2).Children(func() {
+		ui.Text(c, file.Path).FillWidth().MinWidth(0).FontSize(12).TextColor(textColor).SingleLine()
+		ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Text(c, label).FontSize(11).TextColor(color)
+			ui.Text(c, bytes).FontSize(11).TextColor(mutedColor)
+		})
+		if file.Size > 0 && file.Downloaded > 0 {
+			ratio := float32(min(file.Size, file.Downloaded)) / float32(file.Size)
+			ui.Box(c).FillWidth().Height(3).Radius(3).Background(surfHigh).Children(func() {
+				ui.Box(c).FillHeight().WidthPercent(ratio * 100).Radius(3).Background(color)
+			})
+		}
 	})
 }
 

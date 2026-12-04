@@ -29,6 +29,48 @@ func TestSplitCoversWholeFile(t *testing.T) {
 	}
 }
 
+func TestRangeDownloadRetriesTruncatedResponseOnly(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusPartialContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var hits atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") == "bytes=0-1" {
+					w.Header().Set("Content-Range", "bytes 0-1/8")
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write([]byte("ab"))
+					return
+				}
+				hit := hits.Add(1)
+				if status == http.StatusForbidden {
+					w.WriteHeader(status)
+					return
+				}
+				data := "abcdefgh"
+				if hit == 1 {
+					data = data[:3]
+				} else {
+					data = data[3:]
+				}
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(data))
+			}))
+			defer server.Close()
+			dest := filepath.Join(t.TempDir(), "download.bin")
+			outcome := DownloadHTTP(HTTPJob{
+				URL: server.URL, Dest: dest, Part: dest + ".part", MetaPath: dest + ".qg.json",
+				Connections: 1, Progress: NewLiveProgress(0, 0), Ctrl: NewControl(), Limiter: NewDownloadLimiter(0),
+			})
+			if status == http.StatusForbidden {
+				if hits.Load() != 1 || outcome.Kind != OutcomeFailed || outcome.Error != "HTTP 403" {
+					t.Fatalf("requests = %d, outcome = %+v", hits.Load(), outcome)
+				}
+			} else if hits.Load() != 2 || outcome.Kind != OutcomeCompleted {
+				t.Fatalf("requests = %d, outcome = %+v", hits.Load(), outcome)
+			}
+		})
+	}
+}
+
 func TestSplitSmallFileOnePartPerByte(t *testing.T) {
 	parts := splitRanges(10, 16)
 	if len(parts) != 10 || parts[0] != [2]uint64{0, 0} || parts[9] != [2]uint64{9, 9} {
@@ -342,3 +384,143 @@ func TestInterruptibleWaitHonorsStop(t *testing.T) {
 }
 
 func fmtSscanRange(h string, a, b *int64) (int, error) { return fmt.Sscanf(h, "bytes=%d-%d", a, b) }
+
+func TestHTTPClientCookiesExposesSessionJar(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "STOKEN", Value: "fresh", Path: "/"})
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := NewHTTPClient("quickget-test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(Request{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Close()
+
+	cookies := client.Cookies(srv.URL)
+	if len(cookies) != 1 || cookies[0].Name != "STOKEN" || cookies[0].Value != "fresh" {
+		t.Fatalf("unexpected session cookies: %#v", cookies)
+	}
+}
+
+func TestSmallFileFastPathSkipsRangeProbeAndSidecars(t *testing.T) {
+	body := payload(64 * 1024)
+	var getCalls atomic.Int64
+	var sawRange atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		getCalls.Add(1)
+		if r.Header.Get("Range") != "" {
+			sawRange.Store(true)
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "sub", "small.bin")
+	prog := NewLiveProgress(0, 0)
+	out := DownloadHTTP(HTTPJob{
+		URL:              srv.URL + "/small.bin",
+		Dest:             dest,
+		Part:             dest + ".part",
+		MetaPath:         dest + ".qg.json",
+		Connections:      16,
+		Progress:         prog,
+		Ctrl:             NewControl(),
+		Limiter:          NewDownloadLimiter(0),
+		ExpectedSize:     uint64(len(body)),
+		SkipDiskCheck:    true,
+		FastFinalize:     true,
+		PreserveDestName: true,
+	})
+	if out.Kind != OutcomeCompleted || out.Size != uint64(len(body)) {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if getCalls.Load() != 1 || sawRange.Load() {
+		t.Fatalf("expected 1 plain GET without Range probe, got calls=%d sawRange=%v", getCalls.Load(), sawRange.Load())
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("downloaded file mismatch: err=%v len=%d", err, len(got))
+	}
+	if exists(dest+".part") || exists(dest+".qg.json") {
+		t.Fatal("sidecars should not remain after fast-path download")
+	}
+}
+
+func TestMultiRangeReusesFinalURLWithoutLeakingCookiesAndSkipsFinalMetaSave(t *testing.T) {
+	body := payload(5 * 1024 * 1024)
+	var originRangeHits atomic.Int64
+	var cdnHits atomic.Int64
+	var cdnSawCookie atomic.Bool
+	var originSawCookie atomic.Bool
+	var fallbackTriggered atomic.Bool
+
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit := cdnHits.Add(1)
+		if r.Header.Get("Cookie") != "" {
+			cdnSawCookie.Store(true)
+		}
+		// 第 3 次访问模拟 CDN 节点临时失效（403），验证会自动回退到原 URL 续传。
+		if hit == 3 && !fallbackTriggered.Swap(true) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		http.ServeContent(w, r, "big.bin", time.Unix(0, 0), bytes.NewReader(body))
+	}))
+	defer cdnSrv.Close()
+	cdnLocalhostURL := strings.Replace(cdnSrv.URL, "127.0.0.1", "localhost", 1)
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" {
+			originSawCookie.Store(true)
+		}
+		if r.Header.Get("Range") == "bytes=0-1" {
+			http.Redirect(w, r, cdnLocalhostURL+"/cdn/big.bin", http.StatusFound)
+			return
+		}
+		originRangeHits.Add(1)
+		http.ServeContent(w, r, "big.bin", time.Unix(0, 0), bytes.NewReader(body))
+	}))
+	defer originSrv.Close()
+
+	dest := filepath.Join(t.TempDir(), "big.bin")
+	out := DownloadHTTP(HTTPJob{
+		URL:         originSrv.URL + "/orig/big.bin",
+		Dest:        dest,
+		Part:        dest + ".part",
+		MetaPath:    dest + ".qg.json",
+		Connections: 4,
+		Cookies:     "BDUSS=topsecret",
+		Progress:    NewLiveProgress(0, 0),
+		Ctrl:        NewControl(),
+		MaxPartSize: 1024 * 1024,
+		Limiter:     NewDownloadLimiter(0),
+	})
+	if out.Kind != OutcomeCompleted {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if cdnSawCookie.Load() {
+		t.Fatal("cookie leaked to cross-host FinalURL CDN")
+	}
+	if !originSawCookie.Load() {
+		t.Fatal("origin URL should receive Cookie")
+	}
+	if cdnHits.Load() < 2 || !fallbackTriggered.Load() || originRangeHits.Load() == 0 {
+		t.Fatalf("expected FinalURL reuse + fallback: cdnHits=%d fallback=%v originRangeHits=%d",
+			cdnHits.Load(), fallbackTriggered.Load(), originRangeHits.Load())
+	}
+	got, _ := os.ReadFile(dest)
+	if !bytes.Equal(got, body) {
+		t.Fatal("reused/fallback content mismatch")
+	}
+	if exists(dest+".part") || exists(dest+".qg.json") {
+		t.Fatal("sidecars left behind")
+	}
+}

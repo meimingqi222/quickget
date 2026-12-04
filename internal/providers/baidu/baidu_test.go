@@ -191,24 +191,6 @@ func TestEncryptedListWithoutReverseFailsGracefully(t *testing.T) {
 	}
 }
 
-func TestParsesTransferAndOwnDlinkShapes(t *testing.T) {
-	dest, err := parseTransferDest(mustJSON(t, `{"errno":0,"extra":{"list":[{"from_fs_id":123456789012345,"to_fs_id":111,"to":"/QuickGet/a.zip"}]}}`))
-	if err != nil || dest[0] != (transferred{"123456789012345", "111", "/QuickGet/a.zip"}) {
-		t.Fatalf("got %+v %v", dest, err)
-	}
-	if _, err := parseTransferDest(mustJSON(t, `{"errno":0,"info":[{"fsid":"111","path":"/share/a.zip"}]}`)); err == nil {
-		t.Fatal("share-side info.fsid must not count as transfer target")
-	}
-	files, _ := parseOwnDlinks(mustJSON(t, `{"errno":0,"info":[{"dlink":"https://d.pcs.baidu.com/file/a","server_filename":"a.zip","size":9}]}`))
-	if files[0].Filename != "a.zip" || files[0].Size != 9 {
-		t.Fatalf("got %+v", files)
-	}
-	files, _ = parseOwnDlinks(mustJSON(t, `{"errno":0,"dlink":[{"dlink":"https://d/x","filename":"x.bin","size":"2"}]}`))
-	if files[0].Filename != "x.bin" || files[0].Size != 2 {
-		t.Fatalf("got %+v", files)
-	}
-}
-
 func TestRecognizesShareURLsOnly(t *testing.T) {
 	if !IsBaiduShareURL(shareURL) || !IsBaiduShareURL("https://pan.baidu.com/share/init?surl=abcDEF") {
 		t.Fatal("share url rejected")

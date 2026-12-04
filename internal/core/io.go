@@ -116,6 +116,14 @@ func AtomicWrite(path string, data []byte) error {
 
 func FinalizePart(part, dest string) error { return AtomicReplace(part, dest) }
 
+// FinalizePartFast 在无需每次都强制 WRITE_THROUGH 刷盘的批量小文件场景下快速发布成品。
+func FinalizePartFast(part, dest string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	return replaceFileFast(part, dest)
+}
+
 // ConcatFiles 把若干段按顺序拼到 dest。HLS 用；ctrl 非空时每块拷贝前检查暂停 / 取消。
 func ConcatFiles(parts []string, dest string, ctrl *Control) (uint64, error) {
 	temp, out, err := createTempFile(dest)

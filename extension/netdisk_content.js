@@ -1,10 +1,6 @@
 // 网盘分享页（manifest 里声明的各网盘域名）注入的入口按钮。
 //
-// 职责刻意保持极小且厂商无关：只把「当前页面链接」交给 background，
-// 由 QuickGet 主程序里的 providers 插件完成直链解析。不读取页面内部
-// 变量、不解析 DOM 列表——那些都会随各家改版失效。
-// 新增支持一家网盘：manifest 的 content_scripts.matches 加域名即可，
-// 本文件无需改动。
+// 把当前页面链接交给 background，由 QuickGet 主程序解析并下载。
 (() => {
   "use strict";
   if (window.__quickgetNetdiskLoaded) return;
@@ -71,7 +67,7 @@
     }
 
     btn.addEventListener("click", () => {
-      const shareUrl = location.origin + location.pathname + location.search + location.hash;
+      const shareUrl = location.href;
       btn.textContent = "发送中…";
       btn.style.pointerEvents = "none";
       let settled = false;

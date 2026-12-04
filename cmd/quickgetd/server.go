@@ -58,6 +58,7 @@ type server struct {
 	downloadRoot  string
 	mu            sync.Mutex
 	downloads     map[string]*downloadEntry
+	notifyCh      chan struct{}
 	baiduSessions map[string]*cachedBaiduSession
 	baiduScans    map[string]*baiduScanSession
 }
@@ -157,6 +158,7 @@ func newServer(token, downloadRoot string) *server {
 		limiter:       core.NewDownloadLimiter(0),
 		downloadRoot:  downloadRoot,
 		downloads:     map[string]*downloadEntry{},
+		notifyCh:      make(chan struct{}),
 		baiduSessions: map[string]*cachedBaiduSession{},
 		baiduScans:    map[string]*baiduScanSession{},
 	}
@@ -189,6 +191,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/baidu/cleanup", s.authed(func(w http.ResponseWriter, r *http.Request) { s.cleanupNetdisk(w, r, "baidu") }))
 	mux.HandleFunc("POST /v1/baidu/captcha/refresh", s.authed(func(w http.ResponseWriter, r *http.Request) { s.refreshNetdiskCaptcha(w, r, "baidu") }))
 	mux.HandleFunc("POST /v1/downloads", s.authed(s.createDownload))
+	mux.HandleFunc("POST /v1/downloads/batch", s.authed(s.getDownloadsBatch))
+	mux.HandleFunc("GET /v1/downloads/wait", s.authed(s.waitDownloads))
 	mux.HandleFunc("GET /v1/downloads/{id}", s.authed(s.getDownload))
 	mux.HandleFunc("POST /v1/downloads/{id}/cancel", s.authed(s.cancelDownload))
 	return mux
@@ -255,15 +259,16 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool
 }
 
 type createDownloadInput struct {
-	URL         *string `json:"url"`
-	Destination *string `json:"destination"`
-	Filename    *string `json:"filename"`
-	RelPath     *string `json:"rel_path"`
-	Connections *uint32 `json:"connections"`
-	UA          *string `json:"ua,omitempty"`
-	Referer     *string `json:"referer,omitempty"`
-	Cookies     *string `json:"cookies,omitempty"`
-	MaxPartSize *uint64 `json:"max_part_size,omitempty"`
+	URL          *string `json:"url"`
+	Destination  *string `json:"destination"`
+	Filename     *string `json:"filename"`
+	RelPath      *string `json:"rel_path"`
+	Connections  *uint32 `json:"connections"`
+	ExpectedSize *uint64 `json:"expected_size,omitempty"`
+	UA           *string `json:"ua,omitempty"`
+	Referer      *string `json:"referer,omitempty"`
+	Cookies      *string `json:"cookies,omitempty"`
+	MaxPartSize  *uint64 `json:"max_part_size,omitempty"`
 }
 
 func (s *server) createDownload(w http.ResponseWriter, r *http.Request) {
@@ -337,14 +342,25 @@ func (s *server) createDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	task := core.NewTask(core.ProtocolHTTP, url, filename, destination, connections, maxPartSize, "")
+	if input.ExpectedSize != nil && *input.ExpectedSize > 0 {
+		task.Size = *input.ExpectedSize
+	}
 	if input.Referer != nil && strings.TrimSpace(*input.Referer) != "" {
 		task.Referer = strings.TrimSpace(*input.Referer)
 	}
 	if input.Cookies != nil && strings.TrimSpace(*input.Cookies) != "" {
 		task.Cookies = strings.TrimSpace(*input.Cookies)
 	}
-	entry := &downloadEntry{task: task, progress: core.NewLiveProgress(0, 0), control: core.NewControl()}
+	entry := &downloadEntry{task: task, progress: core.NewLiveProgress(0, task.Size), control: core.NewControl()}
+	now := time.Now().Unix()
 	s.mu.Lock()
+	if len(s.downloads) > 512 {
+		for id, e := range s.downloads {
+			if !e.task.Status.IsActive() && e.task.FinishedAt != nil && now-*e.task.FinishedAt > 1800 {
+				delete(s.downloads, id)
+			}
+		}
+	}
 	s.downloads[task.ID] = entry
 	s.mu.Unlock()
 
@@ -367,6 +383,13 @@ func (s *server) tickSpeed(entry *downloadEntry) {
 	}
 }
 
+func (s *server) broadcastDownloadChangeLocked() {
+	if s.notifyCh != nil {
+		close(s.notifyCh)
+	}
+	s.notifyCh = make(chan struct{})
+}
+
 func (s *server) runDownload(entry *downloadEntry, ua string) {
 	s.mu.Lock()
 	task := entry.task
@@ -374,7 +397,6 @@ func (s *server) runDownload(entry *downloadEntry, ua string) {
 	outcome := core.RunTask(&task, ua, entry.progress, entry.control, core.NewLiveMeta(), s.limiter, "")
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := time.Now().Unix()
 	entry.task.FinishedAt = &now
 	switch outcome.Kind {
@@ -391,31 +413,126 @@ func (s *server) runDownload(entry *downloadEntry, ua string) {
 		msg := outcome.Error
 		entry.result = &downloadResult{Error: &msg}
 	}
+	s.broadcastDownloadChangeLocked()
+	s.mu.Unlock()
 }
 
 func (s *server) getDownload(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	entry, ok := s.downloads[r.PathValue("id")]
 	if !ok {
+		s.mu.Unlock()
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, viewOf(entry))
+	view := viewOf(entry)
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *server) getDownloadsBatch(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r, 64*1024)
+	if !ok {
+		return
+	}
+	var input struct {
+		IDs []string `json:"ids"`
+	}
+	if json.Unmarshal(body, &input) != nil {
+		writeText(w, http.StatusBadRequest, "请求 JSON 无效")
+		return
+	}
+	views := make(map[string]downloadView, len(input.IDs))
+	s.mu.Lock()
+	for _, id := range input.IDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if entry, exists := s.downloads[id]; exists {
+			views[id] = viewOf(entry)
+		}
+	}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"downloads": views})
+}
+
+func (s *server) waitDownloads(w http.ResponseWriter, r *http.Request) {
+	rawIDs := strings.TrimSpace(r.URL.Query().Get("ids"))
+	var ids []string
+	for _, part := range strings.Split(rawIDs, ",") {
+		if id := strings.TrimSpace(part); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"downloads": map[string]downloadView{}})
+		return
+	}
+	timeoutMs := 1000
+	if rawTimeout := strings.TrimSpace(r.URL.Query().Get("timeout_ms")); rawTimeout != "" {
+		if v, err := strconv.Atoi(rawTimeout); err == nil {
+			timeoutMs = min(max(v, 10), 5000)
+		}
+	}
+	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
+	defer timer.Stop()
+
+	collectViews := func() (map[string]downloadView, bool, chan struct{}) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.notifyCh == nil {
+			s.notifyCh = make(chan struct{})
+		}
+		views := make(map[string]downloadView, len(ids))
+		anyDone := false
+		for _, id := range ids {
+			entry, exists := s.downloads[id]
+			if !exists {
+				anyDone = true
+				continue
+			}
+			views[id] = viewOf(entry)
+			if !entry.task.Status.IsActive() {
+				anyDone = true
+			}
+		}
+		return views, anyDone, s.notifyCh
+	}
+
+	for {
+		views, anyDone, ch := collectViews()
+		if anyDone {
+			writeJSON(w, http.StatusOK, map[string]any{"downloads": views})
+			return
+		}
+		select {
+		case <-ch:
+		case <-timer.C:
+			views, _, _ := collectViews()
+			writeJSON(w, http.StatusOK, map[string]any{"downloads": views})
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
 }
 
 func (s *server) cancelDownload(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	entry, ok := s.downloads[r.PathValue("id")]
 	if !ok {
+		s.mu.Unlock()
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	if entry.task.Status.IsActive() {
 		entry.control.Stop()
+		s.broadcastDownloadChangeLocked()
 	}
-	writeJSON(w, http.StatusOK, viewOf(entry))
+	view := viewOf(entry)
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, view)
 }
 
 // viewOf 调用方须持有 s.mu。

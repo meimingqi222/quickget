@@ -577,3 +577,73 @@ func TestGenericNetdiskPluginEndpoints(t *testing.T) {
 		t.Fatalf("generic resolve: %d %s", code, body)
 	}
 }
+
+func TestBatchDownloadsAndWaitEndpoints(t *testing.T) {
+	releaseFast := make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/slow") {
+			w.Header().Set("Content-Length", "100000000")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("x"))
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		<-releaseFast
+		data := []byte("fast-small-payload")
+		w.Header().Set("Content-Length", "18")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}))
+	defer origin.Close()
+
+	srv, _ := newTestDaemon(t)
+	auth := "Bearer " + testToken
+
+	code, body := call(t, srv, "POST", "/v1/downloads", auth, `{"url":"`+origin.URL+`/slow","destination":"t1","connections":1}`)
+	if code != 202 {
+		t.Fatalf("create slow: %d %s", code, body)
+	}
+	var slowID struct{ ID string }
+	_ = json.Unmarshal([]byte(body), &slowID)
+
+	code, body = call(t, srv, "POST", "/v1/downloads", auth, `{"url":"`+origin.URL+`/fast","destination":"t1","expected_size":18,"connections":4}`)
+	if code != 202 {
+		t.Fatalf("create fast: %d %s", code, body)
+	}
+	var fastID struct{ ID string }
+	_ = json.Unmarshal([]byte(body), &fastID)
+
+	// 1. 批量查询两个正在进行的下载。
+	code, body = call(t, srv, "POST", "/v1/downloads/batch", auth, `{"ids":["`+slowID.ID+`","`+fastID.ID+`"]}`)
+	if code != 200 {
+		t.Fatalf("batch query: %d %s", code, body)
+	}
+	var batchResp struct {
+		Downloads map[string]view `json:"downloads"`
+	}
+	if err := json.Unmarshal([]byte(body), &batchResp); err != nil || len(batchResp.Downloads) != 2 {
+		t.Fatalf("unexpected batch resp: %v %s", err, body)
+	}
+
+	// 2. 启动长轮询 wait（timeout 3s），50ms 后放行 fast 下载，验证在远小于 3s 内立刻唤醒返回。
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		close(releaseFast)
+	}()
+	start := time.Now()
+	code, body = call(t, srv, "GET", "/v1/downloads/wait?ids="+slowID.ID+","+fastID.ID+"&timeout_ms=3000", auth, "")
+	elapsed := time.Since(start)
+	if code != 200 || elapsed > 1500*time.Millisecond {
+		t.Fatalf("wait failed or too slow: code=%d elapsed=%v body=%s", code, elapsed, body)
+	}
+	var waitResp struct {
+		Downloads map[string]view `json:"downloads"`
+	}
+	_ = json.Unmarshal([]byte(body), &waitResp)
+	if waitResp.Downloads[fastID.ID].Status != "completed" {
+		t.Fatalf("expected fast download completed on wakeup, got %+v", waitResp.Downloads[fastID.ID])
+	}
+
+	_, _ = call(t, srv, "POST", "/v1/downloads/"+slowID.ID+"/cancel", auth, "")
+}

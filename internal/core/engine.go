@@ -39,6 +39,8 @@ func RunTask(task *Task, ua string, progress *LiveProgress, ctrl *Control, meta 
 			URL: task.URL, Dest: task.DestPath(), Part: task.PartPath(), MetaPath: task.MetaPath(),
 			Connections: task.Connections, UA: ua, Referer: task.Referer, Cookies: task.Cookies,
 			Progress: progress, Ctrl: ctrl, MaxPartSize: maxPart, Limiter: limiter, Proxy: proxy,
+			ExpectedSize: task.Size,
+			FastFinalize: task.Size > 0 && task.Size <= smallFileFastThreshold,
 		})
 	}
 	return Failed("无法识别的协议")

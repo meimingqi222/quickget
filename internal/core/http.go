@@ -15,7 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -40,7 +43,26 @@ const (
 	minSteal = 256 * 1024
 	// resumeSaveInterval 节流续传元数据写盘。
 	resumeSaveInterval = time.Second
+	// smallFileFastThreshold 以下的已知大小文件走单次 GET 快路径，跳过 Range 探测与断点元数据写盘。
+	smallFileFastThreshold = 4 * 1024 * 1024
 )
+
+var httpBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, httpBuf)
+		return &b
+	},
+}
+
+func acquireHTTPBuf() *[]byte {
+	return httpBufPool.Get().(*[]byte)
+}
+
+func releaseHTTPBuf(bp *[]byte) {
+	if bp != nil {
+		httpBufPool.Put(bp)
+	}
+}
 
 type PartMeta struct {
 	Start uint64 `json:"start"`
@@ -73,15 +95,26 @@ type HTTPJob struct {
 	MaxPartSize uint64
 	Limiter     *DownloadLimiter
 	Proxy       string
+	// ExpectedSize 是上层已知的文件精确体积（0 表示未知）；小文件可据此走快路径。
+	ExpectedSize uint64
+	// SkipDiskCheck 由批量任务统一做磁盘空间校验时置 true，避免每个小文件重复系统调用。
+	SkipDiskCheck bool
+	// FastFinalize 在批量小文件场景跳过 WRITE_THROUGH 强制刷盘。
+	FastFinalize bool
+	// PreserveDestName 置 true 时保留调用方给定的文件名，不被 Content-Disposition 覆盖。
+	PreserveDestName bool
 }
 
 func DownloadHTTP(job HTTPJob) JobOutcome {
 	if job.Ctrl.Interrupted() {
 		return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), job.Progress.Total())
 	}
-	client, err := NewHTTPClient(job.UA, job.Proxy)
+	client, err := NewStatelessHTTPClient(job.UA, job.Proxy)
 	if err != nil {
-		return Failed(err.Error())
+		return FailedCause(err)
+	}
+	if job.ExpectedSize > 0 && job.ExpectedSize <= smallFileFastThreshold && !exists(job.Part) {
+		return directSmallDownload(client, &job)
 	}
 	permit := AcquireNetworkWorker(job.Ctrl)
 	if permit == nil {
@@ -93,10 +126,10 @@ func DownloadHTTP(job HTTPJob) JobOutcome {
 		if job.Ctrl.Interrupted() {
 			return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), job.Progress.Total())
 		}
-		return Failed(err.Error())
+		return FailedCause(err)
 	}
 
-	if info.Filename != "" {
+	if info.Filename != "" && !job.PreserveDestName {
 		logf("HTTP 文件名: %s", info.Filename)
 		if clean := SanitizeFilename(info.Filename); clean != "" {
 			job.Dest, job.Part, job.MetaPath = retargetDest(job.Dest, job.Part, job.MetaPath, clean)
@@ -107,6 +140,176 @@ func DownloadHTTP(job HTTPJob) JobOutcome {
 		return multiRange(client, &job, info)
 	}
 	return singleStream(client, &job, info)
+}
+
+func directSmallDownload(client *HTTPClient, job *HTTPJob) JobOutcome {
+	permit := AcquireNetworkWorker(job.Ctrl)
+	if permit == nil {
+		return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), job.ExpectedSize)
+	}
+	defer permit.Release()
+
+	if !job.SkipDiskCheck {
+		if err := CheckSpace(filepath.Dir(job.Part), job.ExpectedSize); err != nil {
+			return Failed(err.Error())
+		}
+	}
+
+	bp := acquireHTTPBuf()
+	defer releaseHTTPBuf(bp)
+	buf := *bp
+
+	var lastOutcome JobOutcome
+	for attempt := range 3 {
+		if job.Ctrl.Interrupted() {
+			return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), job.ExpectedSize)
+		}
+		if attempt > 0 && WaitInterruptible(job.Ctrl, time.Duration(300*attempt)*time.Millisecond) {
+			return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), job.ExpectedSize)
+		}
+		outcome, retryable := directSmallDownloadOnce(client, job, buf)
+		if !retryable || outcome.Kind == OutcomeCompleted {
+			return outcome
+		}
+		lastOutcome = outcome
+	}
+	if lastOutcome.Kind == 0 && lastOutcome.Error == "" {
+		return Failed("下载失败")
+	}
+	return lastOutcome
+}
+
+func directSmallDownloadOnce(client *HTTPClient, job *HTTPJob, buf []byte) (JobOutcome, bool) {
+	ctx, stall := context.WithCancel(job.Ctrl.Context())
+	defer stall()
+	watchdog := time.AfterFunc(rangeTimeout, stall)
+	defer watchdog.Stop()
+
+	resp, err := client.Do(Request{URL: job.URL, Header: attachAuth(nil, job.Referer, job.Cookies), Ctx: ctx})
+	if err != nil {
+		if job.Ctrl.Interrupted() {
+			return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), job.ExpectedSize), false
+		}
+		if ctx.Err() != nil {
+			return FailedCause(context.DeadlineExceeded), true
+		}
+		return FailedCause(err), isTransientNetworkError(err)
+	}
+	defer resp.Close()
+
+	code := resp.StatusCode
+	if !isSuccess(code) {
+		retryable := code >= 500 || code == http.StatusTooManyRequests
+		return Failed(fmt.Sprintf("HTTP %d", code)), retryable
+	}
+
+	if !job.PreserveDestName {
+		if name, ok := FilenameFromDisposition(resp.Header.Get("Content-Disposition")); ok {
+			if clean := SanitizeFilename(name); clean != "" {
+				job.Dest, job.Part, job.MetaPath = retargetDest(job.Dest, job.Part, job.MetaPath, clean)
+			}
+		}
+	}
+
+	expected := job.ExpectedSize
+	if resp.ContentLength > 0 {
+		expected = uint64(resp.ContentLength)
+	}
+	job.Progress.Reset(0)
+	job.Progress.SetTotal(expected)
+
+	f, err := os.OpenFile(job.Part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(filepath.Dir(job.Part), 0o755); mkErr != nil {
+			return Failed(mkErr.Error()), false
+		}
+		f, err = os.OpenFile(job.Part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	}
+	if err != nil {
+		return Failed(err.Error()), false
+	}
+
+	var headBuf [4]byte
+	headLen := 0
+	var written uint64
+	for {
+		if job.Ctrl.Interrupted() {
+			f.Close()
+			_ = os.Remove(job.Part)
+			return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), expected), false
+		}
+		allowed := job.Limiter.Acquire(len(buf), job.Ctrl)
+		if allowed == 0 {
+			f.Close()
+			_ = os.Remove(job.Part)
+			return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), expected), false
+		}
+		n, rerr := resp.Body.Read(buf[:allowed])
+		if n > 0 {
+			watchdog.Reset(rangeTimeout)
+			if headLen < len(headBuf) {
+				cp := min(n, len(headBuf)-headLen)
+				copy(headBuf[headLen:], buf[:cp])
+				headLen += cp
+			}
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				f.Close()
+				_ = os.Remove(job.Part)
+				return Failed(werr.Error()), false
+			}
+			written += uint64(n)
+			job.Progress.Add(uint64(n))
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			f.Close()
+			_ = os.Remove(job.Part)
+			if job.Ctrl.Interrupted() {
+				return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), expected), false
+			}
+			if ctx.Err() != nil {
+				return FailedCause(context.DeadlineExceeded), true
+			}
+			return FailedCause(rerr), isTransientNetworkError(rerr)
+		}
+	}
+	if cerr := f.Close(); cerr != nil {
+		_ = os.Remove(job.Part)
+		return Failed(cerr.Error()), false
+	}
+
+	if (resp.ContentLength > 0 && written < uint64(resp.ContentLength)) || written == 0 {
+		_ = os.Remove(job.Part)
+		return FailedCause(io.ErrUnexpectedEOF), true
+	}
+	head := headBuf[:headLen]
+	destName := filepath.Base(job.Dest)
+	if filenameLooksZip(destName) || looksZipLocal(head) {
+		if !looksZipLocal(head) {
+			_ = os.Remove(job.Part)
+			return Failed("文件开头不是 zip（常见原因：分段空洞，预分配的零把开头占了）"), false
+		}
+		if !zipHasEOCD(job.Part) {
+			_ = os.Remove(job.Part)
+			return Failed("zip 目录缺失，文件不完整，不会改成成品名"), false
+		}
+	}
+	if isAllZero(head) {
+		_ = os.Remove(job.Part)
+		return Failed("文件开头全是空字节，不能当完成品"), false
+	}
+	if job.Ctrl.Interrupted() {
+		return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), written), false
+	}
+	if err := finalizeJobPart(job); err != nil {
+		return Failed(err.Error()), false
+	}
+	_ = os.Remove(job.MetaPath)
+	job.Progress.SetTotal(written)
+	job.Progress.SetDownloaded(written)
+	return Completed(written, job.Dest), false
 }
 
 type RemoteInfo struct {
@@ -153,7 +356,11 @@ func probeRemote(client *HTTPClient, url, referer, cookies string, ctrl *Control
 			logf("HTTP 探测 Range 第 %d 次网络失败：%s", attempt+1, lastErr)
 			continue
 		}
-		resp.Close()
+		if resp.StatusCode == http.StatusPartialContent {
+			resp.DrainAndClose(64)
+		} else {
+			resp.Close()
+		}
 		if interrupted() {
 			return RemoteInfo{}, errInterrupted
 		}
@@ -168,7 +375,11 @@ func probeRemote(client *HTTPClient, url, referer, cookies string, ctrl *Control
 		return RemoteInfo{}, errInterrupted
 	}
 	if resp, err := client.Do(req(http.MethodHead, nil)); err == nil {
-		resp.Close()
+		if resp.StatusCode == http.StatusPartialContent {
+			resp.DrainAndClose(64)
+		} else {
+			resp.Close()
+		}
 		if interrupted() {
 			return RemoteInfo{}, errInterrupted
 		}
@@ -185,7 +396,7 @@ func probeRemote(client *HTTPClient, url, referer, cookies string, ctrl *Control
 	resp, err := client.Do(req(http.MethodGet, nil))
 	if err != nil {
 		if lastErr != "" {
-			return RemoteInfo{}, fmt.Errorf("%v（初次连接错误：%s）", err, lastErr)
+			return RemoteInfo{}, fmt.Errorf("%w（初次连接错误：%s）", err, lastErr)
 		}
 		return RemoteInfo{}, err
 	}
@@ -200,6 +411,16 @@ func probeRemote(client *HTTPClient, url, referer, cookies string, ctrl *Control
 }
 
 func isSuccess(code int) bool { return code >= 200 && code < 300 }
+
+func isTransientNetworkError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary())
+}
 
 func infoFromResponse(resp *http.Response, rangeRequested bool) RemoteInfo {
 	status := resp.StatusCode
@@ -419,6 +640,7 @@ func unread(p *livePart) uint64 {
 type partPool struct {
 	mu    sync.Mutex
 	parts []*livePart
+	err   error
 }
 
 func (pool *partPool) snapshot() []PartMeta {
@@ -485,9 +707,23 @@ func (pool *partPool) stealFrom() *livePart {
 	return stolen
 }
 
+func (pool *partPool) allFinished() bool {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for _, p := range pool.parts {
+		if unread(p) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (pool *partPool) takeWork() *livePart {
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
+	if pool.err != nil {
+		return nil
+	}
 	for _, p := range pool.parts {
 		if unread(p) == 0 {
 			continue
@@ -497,6 +733,53 @@ func (pool *partPool) takeWork() *livePart {
 		}
 	}
 	return pool.stealFrom()
+}
+
+type rangeTarget struct {
+	origURL       string
+	origCookies   string
+	directURL     string
+	directCookies string
+	useOrig       atomic.Bool
+}
+
+func newRangeTarget(job *HTTPJob, finalURL string) *rangeTarget {
+	rt := &rangeTarget{
+		origURL:     job.URL,
+		origCookies: job.Cookies,
+	}
+	if finalURL != "" && finalURL != job.URL {
+		rt.directURL = finalURL
+		if finalURLCookieSafe(job.URL, finalURL) {
+			rt.directCookies = job.Cookies
+		}
+	} else {
+		rt.useOrig.Store(true)
+	}
+	return rt
+}
+
+func (rt *rangeTarget) current() (targetURL, targetCookies string, usedDirect bool) {
+	if !rt.useOrig.Load() && rt.directURL != "" {
+		return rt.directURL, rt.directCookies, true
+	}
+	return rt.origURL, rt.origCookies, false
+}
+
+// finalURLCookieSafe 仅在重定向后的主机名与原始地址同主域/子域时允许继续附带 Cookie，
+// 防止将网盘身份 Cookie（如 BDUSS）发往第三方 CDN 域（如 *.baidupcs.com）。
+func finalURLCookieSafe(origRaw, finalRaw string) bool {
+	uo, eo := url.Parse(origRaw)
+	uf, ef := url.Parse(finalRaw)
+	if eo != nil || ef != nil {
+		return false
+	}
+	oh := strings.ToLower(uo.Hostname())
+	fh := strings.ToLower(uf.Hostname())
+	if oh == "" || fh == "" {
+		return false
+	}
+	return fh == oh || strings.HasSuffix(fh, "."+oh)
 }
 
 func multiRange(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome {
@@ -524,8 +807,10 @@ func multiRange(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome {
 	}
 	job.Progress.Reset(already)
 
-	if err := CheckSpaceForPart(job.Part, info.Size); err != nil {
-		return Failed(err.Error())
+	if !job.SkipDiskCheck {
+		if err := CheckSpaceForPart(job.Part, info.Size); err != nil {
+			return Failed(err.Error())
+		}
 	}
 	f, err := OpenPart(job.Part)
 	if err != nil {
@@ -564,6 +849,7 @@ func multiRange(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome {
 		initials = append(initials, nil)
 	}
 
+	target := newRangeTarget(job, info.FinalURL)
 	resume := &resumeWriter{path: job.MetaPath}
 	persist := func(force bool) {
 		resume.saveWith(force, func() ResumeMeta {
@@ -582,21 +868,26 @@ func multiRange(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome {
 		go func() {
 			defer wg.Done()
 			defer permit.Release()
-			rangeWorker(client, job, assigned, pool, persist)
+			rangeWorker(client, job, target, assigned, pool, persist)
 		}()
 	}
 	wg.Wait()
 
 	snap := pool.snapshot()
 	complete := allDone(snap)
-	resume.saveWith(true, func() ResumeMeta {
-		return ResumeMeta{URL: job.URL, Size: info.Size, ETag: info.ETag, Parts: snap}
-	})
+	if !complete {
+		resume.saveWith(true, func() ResumeMeta {
+			return ResumeMeta{URL: job.URL, Size: info.Size, ETag: info.ETag, Parts: snap}
+		})
+	}
 	if job.Ctrl.Interrupted() {
 		return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), info.Size)
 	}
 	if complete {
 		return finishOK(job, info.Size)
+	}
+	if pool.err != nil {
+		return FailedCause(pool.err)
 	}
 	return Failed("分段未完成，请重试")
 }
@@ -610,16 +901,18 @@ func allDone(parts []PartMeta) bool {
 	return true
 }
 
-func rangeWorker(client *HTTPClient, job *HTTPJob, assigned *livePart, pool *partPool, persist func(bool)) {
+func rangeWorker(client *HTTPClient, job *HTTPJob, target *rangeTarget, assigned *livePart, pool *partPool, persist func(bool)) {
 	// 每个 worker 只打开一次 .part 并复用缓冲区；每个 4 MiB Range 都重新 open 文件和
 	// 分配缓冲在短 Range/高速 SSD 下开销很明显。
 	f, err := OpenPart(job.Part)
 	if err != nil {
-		logf("打开分段文件失败：%v", err)
+		pool.recordError(err)
 		return
 	}
 	defer f.Close()
-	buf := make([]byte, httpBuf)
+	bp := acquireHTTPBuf()
+	defer releaseHTTPBuf(bp)
+	buf := *bp
 	for {
 		if job.Ctrl.Interrupted() {
 			return
@@ -631,46 +924,69 @@ func rangeWorker(client *HTTPClient, job *HTTPJob, assigned *livePart, pool *par
 				return
 			}
 		}
-		downloadPart(client, job, f, buf, part)
+		err := downloadPart(client, job, target, f, buf, part)
+		if err != nil {
+			pool.recordError(err)
+		}
 		part.busy.Store(false)
-		// 节流后的快照不会阻塞每个 Range；循环结束前的强制保存由调用方完成。
-		persist(false)
+		// 若全部分片均已完成，跳过中间元数据写盘；仅在尚未完成时节流落盘。
+		if !pool.allFinished() {
+			persist(false)
+		}
+		if err != nil {
+			return
+		}
 	}
 }
 
-func downloadPart(client *HTTPClient, job *HTTPJob, f *os.File, buf []byte, part *livePart) {
+func (pool *partPool) recordError(err error) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if pool.err == nil || (isTransientNetworkError(pool.err) && !isTransientNetworkError(err)) {
+		pool.err = err
+	}
+}
+
+func downloadPart(client *HTTPClient, job *HTTPJob, target *rangeTarget, f *os.File, buf []byte, part *livePart) error {
 	attempt := 0
 	for unread(part) > 0 {
 		if job.Ctrl.Interrupted() {
-			return
+			return nil
 		}
 		pos := part.start + part.written.Load()
 		end := part.end.Load()
 		if pos > end {
-			return
+			return nil
 		}
 		windowEnd := min(pos+httpWindow-1, end)
-		if err := fetchRange(client, job, f, buf, pos, windowEnd, part); err != nil {
+		targetURL, targetCookies, usedDirect := target.current()
+		if err := fetchRange(client, job, targetURL, targetCookies, f, buf, pos, windowEnd, part); err != nil {
+			if usedDirect {
+				// 复用重定向后的直链遇异常时立刻切回原 URL（重新走 302 取新 CDN 节点）重试一次。
+				target.useOrig.Store(true)
+				continue
+			}
 			attempt++
-			if attempt > httpRetries {
-				return
+			if !isTransientNetworkError(err) || attempt > httpRetries {
+				return err
 			}
 			if WaitInterruptible(job.Ctrl, time.Duration(200*attempt)*time.Millisecond) {
-				return
+				return nil
 			}
 			continue
 		}
 		attempt = 0
 	}
+	return nil
 }
 
-func fetchRange(client *HTTPClient, job *HTTPJob, f *os.File, buf []byte, from, reqEnd uint64, part *livePart) error {
+func fetchRange(client *HTTPClient, job *HTTPJob, targetURL, targetCookies string, f *os.File, buf []byte, from, reqEnd uint64, part *livePart) error {
 	if from > reqEnd || job.Ctrl.Interrupted() {
 		return nil
 	}
 	resp, err := client.Do(Request{
-		URL:     job.URL,
-		Header:  attachAuth(http.Header{"Range": {fmt.Sprintf("bytes=%d-%d", from, reqEnd)}}, job.Referer, job.Cookies),
+		URL:     targetURL,
+		Header:  attachAuth(http.Header{"Range": {fmt.Sprintf("bytes=%d-%d", from, reqEnd)}}, job.Referer, targetCookies),
 		Timeout: rangeTimeout,
 		Ctx:     job.Ctrl.Context(),
 	})
@@ -726,8 +1042,8 @@ func fetchRange(client *HTTPClient, job *HTTPJob, f *os.File, buf []byte, from, 
 			return rerr
 		}
 	}
-	if !gotAny {
-		return errors.New("空的分段响应")
+	if !gotAny || (offset <= reqEnd && offset <= part.end.Load()) {
+		return io.ErrUnexpectedEOF
 	}
 	return nil
 }
@@ -763,7 +1079,10 @@ func singleStream(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome 
 		if job.Ctrl.Interrupted() {
 			return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), info.Size)
 		}
-		return Failed(err.Error())
+		if ctx.Err() != nil {
+			return FailedCause(context.DeadlineExceeded)
+		}
+		return FailedCause(err)
 	}
 	defer resp.Close()
 	code := resp.StatusCode
@@ -780,8 +1099,10 @@ func singleStream(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome 
 		offset = resumeFrom
 	}
 
-	if err := CheckSpaceForPart(job.Part, info.Size); err != nil {
-		return Failed(err.Error())
+	if !job.SkipDiskCheck {
+		if err := CheckSpaceForPart(job.Part, info.Size); err != nil {
+			return Failed(err.Error())
+		}
 	}
 	f, err := OpenPart(job.Part)
 	if err != nil {
@@ -790,7 +1111,9 @@ func singleStream(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome 
 	if info.Size > 0 {
 		Preallocate(f, info.Size)
 	}
-	buf := make([]byte, httpBuf)
+	bp := acquireHTTPBuf()
+	defer releaseHTTPBuf(bp)
+	buf := *bp
 	for {
 		if job.Ctrl.Interrupted() {
 			f.Close()
@@ -819,7 +1142,10 @@ func singleStream(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome 
 			if job.Ctrl.Interrupted() {
 				return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), info.Size)
 			}
-			return Failed(rerr.Error())
+			if ctx.Err() != nil {
+				return FailedCause(context.DeadlineExceeded)
+			}
+			return FailedCause(rerr)
 		}
 	}
 	f.Close()
@@ -827,6 +1153,13 @@ func singleStream(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome 
 		return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), info.Size)
 	}
 	return finishOK(job, max(offset, info.Size))
+}
+
+func finalizeJobPart(job *HTTPJob) error {
+	if job.FastFinalize {
+		return FinalizePartFast(job.Part, job.Dest)
+	}
+	return FinalizePart(job.Part, job.Dest)
 }
 
 func finishOK(job *HTTPJob, size uint64) JobOutcome {
@@ -837,7 +1170,7 @@ func finishOK(job *HTTPJob, size uint64) JobOutcome {
 	if job.Ctrl.Interrupted() {
 		return FromInterrupt(job.Ctrl, job.Progress.Downloaded(), size)
 	}
-	if err := FinalizePart(job.Part, job.Dest); err != nil {
+	if err := finalizeJobPart(job); err != nil {
 		return Failed(err.Error())
 	}
 	_ = os.Remove(job.MetaPath)

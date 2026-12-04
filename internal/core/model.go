@@ -100,16 +100,18 @@ type Task struct {
 
 // NetdiskTaskMeta 记录聚合网盘任务的分享来源、Manifest 侧车路径与汇总计数。
 type NetdiskTaskMeta struct {
-	Provider       string `json:"provider"`
-	ShareURL       string `json:"share_url"`
-	Dir            string `json:"dir,omitempty"`
-	Sekey          string `json:"sekey,omitempty"`
-	JSToken        string `json:"js_token,omitempty"`
-	ManifestPath   string `json:"manifest_path,omitempty"`
-	TotalFiles     int    `json:"total_files,omitempty"`
-	CompletedFiles int    `json:"completed_files,omitempty"`
-	FailedFiles    int    `json:"failed_files,omitempty"`
-	Scanning       bool   `json:"-"`
+	Provider       string               `json:"provider"`
+	ShareURL       string               `json:"share_url"`
+	Dir            string               `json:"dir,omitempty"`
+	Sekey          string               `json:"sekey,omitempty"`
+	JSToken        string               `json:"js_token,omitempty"`
+	BaiduSignature *BaiduShareSignature `json:"-"`
+	ManifestPath   string               `json:"manifest_path,omitempty"`
+	TotalFiles     int                  `json:"total_files,omitempty"`
+	CompletedFiles int                  `json:"completed_files,omitempty"`
+	FailedFiles    int                  `json:"failed_files,omitempty"`
+	Scanning       bool                 `json:"-"`
+	InitialSession *ShareEnumResult     `json:"-"`
 }
 
 // BtPeers 是 BT 节点汇总。Tracker / DHT / 入站都算进这里。
@@ -123,6 +125,7 @@ type TaskFile struct {
 	Path       string `json:"path"`
 	Size       uint64 `json:"size"`
 	Downloaded uint64 `json:"downloaded"`
+	Status     string `json:"status,omitempty"`
 }
 
 // NewTask 构造一个新下载任务，填入最常用的字段；调用方可再覆盖其余公开字段。

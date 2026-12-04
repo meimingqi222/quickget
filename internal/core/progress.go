@@ -188,6 +188,7 @@ type JobOutcome struct {
 	// Path 是完成后的成品路径。
 	Path  string
 	Error string
+	cause error
 	// Captcha 保留网盘验证码挑战，供 CLI 等交互入口展示并重试。
 	Captcha *CaptchaError
 }
@@ -205,9 +206,9 @@ func FailedCause(err error) JobOutcome {
 	}
 	var ce *CaptchaError
 	if errors.As(err, &ce) {
-		return JobOutcome{Kind: OutcomeFailed, Error: err.Error(), Captcha: ce}
+		return JobOutcome{Kind: OutcomeFailed, Error: err.Error(), Captcha: ce, cause: err}
 	}
-	return Failed(err.Error())
+	return JobOutcome{Kind: OutcomeFailed, Error: err.Error(), cause: err}
 }
 
 func FromInterrupt(ctrl *Control, downloaded, size uint64) JobOutcome {

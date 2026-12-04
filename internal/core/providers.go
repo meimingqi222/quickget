@@ -36,8 +36,10 @@ type NetdiskRequest struct {
 	Fids []string `json:"fids"`
 	// Sekey 是提取码/访问凭证覆盖；一般留空，由各家从 Cookie 自行提取。
 	Sekey *string `json:"sekey"`
-	// JSToken 是分享页 window.jsToken。百度 sharedownload 不带它会回加密 list。
+	// JSToken 是分享页 window.jsToken，供百度 sharedownload 使用。
 	JSToken string `json:"js_token,omitempty"`
+	// BaiduSignature 是浏览器在当前分享页取得的短期下载签名。
+	BaiduSignature *BaiduShareSignature `json:"baidu_signature,omitempty"`
 	// Dir 可选，指定从分享内的某个子目录开始枚举（如 "/示例资料/项目文档"）。
 	Dir string `json:"dir,omitempty"`
 	// Vcode/VcodeStr 是用户输入的图形验证码及配套串：当服务端返回 *CaptchaError
@@ -46,6 +48,11 @@ type NetdiskRequest struct {
 	VcodeStr string `json:"vcode_str,omitempty"`
 	// CaptchaKind 区分分享提取码验证与文件换链验证，避免把一次性验证码发给错误接口。
 	CaptchaKind string `json:"captcha_kind,omitempty"`
+}
+
+type BaiduShareSignature struct {
+	Sign      string `json:"sign"`
+	Timestamp string `json:"timestamp"`
 }
 
 const (

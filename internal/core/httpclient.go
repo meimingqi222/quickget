@@ -11,14 +11,67 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
 const maxRedirects = 16
 
+type transportKey struct {
+	proxy              string
+	disableCompression bool
+}
+
+var (
+	transportPoolMu sync.Mutex
+	transportPool   = map[transportKey]*http.Transport{}
+)
+
+func getSharedTransport(proxy string, disableCompression bool) (*http.Transport, error) {
+	proxy = strings.TrimSpace(proxy)
+	var proxyURL *url.URL
+	if proxy != "" {
+		u, err := url.Parse(proxy)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return nil, fmt.Errorf("代理地址无效：%s", proxy)
+		}
+		proxyURL = u
+	}
+
+	key := transportKey{proxy: proxy, disableCompression: disableCompression}
+	transportPoolMu.Lock()
+	defer transportPoolMu.Unlock()
+	if tr, ok := transportPool[key]; ok {
+		return tr, nil
+	}
+
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: 15 * time.Second,
+		// 跨文件/跨分片复用长连接，避免小文件与分片频繁触发 DNS/TCP/TLS 握手与慢启动。
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
+		DisableCompression:  disableCompression,
+		ForceAttemptHTTP2:   false,
+		// 非 nil 的空表关闭 HTTP/2：多连接 Range 需要真正独立的 TCP 连接。
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+	if proxyURL != nil {
+		tr.Proxy = http.ProxyURL(proxyURL)
+	}
+	transportPool[key] = tr
+	return tr, nil
+}
+
 // HTTPClient 包一层 *http.Client，统一默认头、Cookie 与超时语义。
 type HTTPClient struct {
 	*http.Client
+	jar http.CookieJar
 }
 
 // NewHTTPClient 构造下载与网盘解析共用的客户端：只走 HTTP/1.1、最多跟随 16 次重定向、
@@ -28,42 +81,37 @@ type HTTPClient struct {
 // 在响应里 Set-Cookie 更新 BDCLND/sekey 等，必须自动回传，否则被风控。调用方显式带
 // Cookie 头时以调用方为准，不再混入会话里的 Cookie。
 func NewHTTPClient(ua, proxy string) (*HTTPClient, error) {
-	return newHTTPClient(ua, proxy, true)
+	return newHTTPClient(ua, proxy, true, true, true)
 }
 
 // NewHTTPClientNoRedirect 构造不自动跟随 3xx 重定向的客户端（供网盘插件捕获 302 Location 直链）。
 func NewHTTPClientNoRedirect(ua, proxy string) (*HTTPClient, error) {
-	return newHTTPClient(ua, proxy, false)
+	return newHTTPClient(ua, proxy, false, true, true)
 }
 
-func newHTTPClient(ua, proxy string, followRedirects bool) (*HTTPClient, error) {
-	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout: 15 * time.Second,
-		// 多 worker 并发领分片时频繁建连会触发 TLS 握手/慢启动，掉速明显。
-		// 提高每 host 空闲连接上限，让 worker 领新分片时能复用已建连接。
-		MaxIdleConns:        64,
-		MaxIdleConnsPerHost: 32,
-		IdleConnTimeout:     90 * time.Second,
-		DisableCompression:  true,
-		ForceAttemptHTTP2:   false,
-		// 非 nil 的空表关闭 HTTP/2：多连接 Range 需要真正独立的 TCP 连接。
-		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+// NewAPIHTTPClient 构造用于网盘 JSON/HTML API 的客户端：复用连接池、维护独立会话 CookieJar，
+// 并启用 gzip 压缩传输以加速大目录树响应。
+func NewAPIHTTPClient(ua, proxy string) (*HTTPClient, error) {
+	return newHTTPClient(ua, proxy, true, true, false)
+}
+
+// NewStatelessHTTPClient 构造用于直链文件下载的无状态客户端：共享底层连接池但不维护 CookieJar，
+// 防止不同文件或重定向之间隐式串 Cookie。
+func NewStatelessHTTPClient(ua, proxy string) (*HTTPClient, error) {
+	return newHTTPClient(ua, proxy, true, false, true)
+}
+
+func newHTTPClient(ua, proxy string, followRedirects, withJar, disableCompression bool) (*HTTPClient, error) {
+	transport, err := getSharedTransport(proxy, disableCompression)
+	if err != nil {
+		return nil, err
 	}
-	if proxy = strings.TrimSpace(proxy); proxy != "" {
-		u, err := url.Parse(proxy)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return nil, fmt.Errorf("代理地址无效：%s", proxy)
-		}
-		transport.Proxy = http.ProxyURL(u)
+	var jar http.CookieJar
+	if withJar {
+		jar, _ = cookiejar.New(nil)
 	}
-	jar, _ := cookiejar.New(nil)
 	client := &http.Client{
-		Transport: &sessionTransport{base: transport, jar: jar, ua: ua},
+		Transport: &sessionTransport{base: transport, jar: jar, ua: ua, disableCompression: disableCompression},
 	}
 	if followRedirects {
 		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -75,14 +123,28 @@ func newHTTPClient(ua, proxy string, followRedirects bool) (*HTTPClient, error) 
 	} else {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
-	return &HTTPClient{client}, nil
+	return &HTTPClient{Client: client, jar: jar}, nil
+}
+
+// Cookies 返回会话 jar 当前会为指定 URL 回带的 Cookie。显式 Cookie 头之外的
+// 登录态修补（例如重定向链上补发的会话票据）由调用方按需合并。
+func (c *HTTPClient) Cookies(rawURL string) []*http.Cookie {
+	if c == nil || c.jar == nil {
+		return nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil
+	}
+	return c.jar.Cookies(u)
 }
 
 // sessionTransport 补默认头并维护 Cookie 会话。每一跳重定向都会经过这里。
 type sessionTransport struct {
-	base http.RoundTripper
-	jar  http.CookieJar
-	ua   string
+	base               http.RoundTripper
+	jar                http.CookieJar
+	ua                 string
+	disableCompression bool
 }
 
 func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -93,10 +155,10 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "*/*")
 	}
-	if req.Header.Get("Accept-Encoding") == "" {
+	if t.disableCompression && req.Header.Get("Accept-Encoding") == "" {
 		req.Header.Set("Accept-Encoding", "identity")
 	}
-	if req.Header.Get("Cookie") == "" {
+	if t.jar != nil && req.Header.Get("Cookie") == "" {
 		for _, c := range t.jar.Cookies(req.URL) {
 			req.AddCookie(c)
 		}
@@ -105,8 +167,10 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if err != nil {
 		return nil, err
 	}
-	if cookies := resp.Cookies(); len(cookies) > 0 {
-		t.jar.SetCookies(req.URL, cookies)
+	if t.jar != nil {
+		if cookies := resp.Cookies(); len(cookies) > 0 {
+			t.jar.SetCookies(req.URL, cookies)
+		}
 	}
 	return resp, nil
 }
@@ -122,6 +186,21 @@ func (r *Response) Close() {
 		return
 	}
 	if r.Body != nil {
+		r.Body.Close()
+	}
+	r.cancel()
+}
+
+// DrainAndClose 先尝试读完最多 maxBytes 字节再关闭 Body，使短探测（如 bytes=0-1）
+// 对应的底层 HTTP/1.1 TCP 连接能够回收到连接池复用，而不是被 net/http 强制关闭。
+func (r *Response) DrainAndClose(maxBytes int64) {
+	if r == nil {
+		return
+	}
+	if r.Body != nil {
+		if maxBytes > 0 {
+			_, _ = io.CopyN(io.Discard, r.Body, maxBytes)
+		}
 		r.Body.Close()
 	}
 	r.cancel()

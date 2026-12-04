@@ -152,13 +152,14 @@ func BuildNetdiskBatchTask(
 		OutputDir:   outDir,
 		MaxPartSize: provider.MaxPartSize(),
 		Netdisk: &NetdiskTaskMeta{
-			Provider:     provider.ID(),
-			ShareURL:     req.ShareURL,
-			Dir:          req.Dir,
-			Sekey:        sekey,
-			JSToken:      req.JSToken,
-			ManifestPath: manifestPath,
-			Scanning:     true,
+			Provider:       provider.ID(),
+			ShareURL:       req.ShareURL,
+			Dir:            req.Dir,
+			Sekey:          sekey,
+			JSToken:        req.JSToken,
+			BaiduSignature: req.BaiduSignature,
+			ManifestPath:   manifestPath,
+			Scanning:       true,
 		},
 	}
 }
@@ -265,6 +266,7 @@ func DownloadNetdiskShare(ctx context.Context, provider ShareProvider, req Netdi
 		}
 		task := BuildNetdiskBatchTask(provider, req, rootName, opts.SaveDir, opts.Connections, rawCookies, apiUA)
 		task.CaptchaHandler = opts.CaptchaHandler
+		task.Netdisk.InitialSession = probed
 		// CLI 侧一次性运行完后清理侧车 Manifest（暂停/中止时保留以便后续排查或续传）。
 		outcome := DownloadNetdiskBatch(&task, apiUA, opts.Progress, opts.Ctrl, opts.Meta, opts.Limiter, opts.Proxy)
 		if outcome.Kind == OutcomeCompleted && task.Netdisk != nil && task.Netdisk.ManifestPath != "" {

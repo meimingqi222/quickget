@@ -38,6 +38,7 @@
     "contextMenus",
     "nativeMessaging",
     "cookies",
+    "scripting",
     "activeTab",
     "storage",
     "downloads",

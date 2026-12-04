@@ -492,6 +492,7 @@ func (r *Root) applyNetdiskBatchStreaming(
 			if nd.JSToken != "" {
 				t.Netdisk.JSToken = nd.JSToken
 			}
+			t.Netdisk.BaiduSignature = nd.BaiduSignature
 			if nd.Sekey != nil && strings.TrimSpace(*nd.Sekey) != "" {
 				t.Netdisk.Sekey = strings.TrimSpace(*nd.Sekey)
 			}

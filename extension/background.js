@@ -209,12 +209,94 @@ function isNetdiskShareUrl(url) {
   }
 }
 
-async function sendNetdiskShare(shareUrl, jsToken) {
+// Chrome serializes this function and runs it in the Baidu tab's main world.
+async function readBaiduShareSession(shareUrl) {
+  if (location.origin !== "https://pan.baidu.com" || location.href !== shareUrl) return null;
+
+  const page = window.__DISK_SHARE_V2_LOCALS__;
+  const locals = window.locals;
+  const field = (key) => page?.[key] || (typeof locals?.get === "function" ? locals.get(key) : locals?.[key]);
+  const signature = (value) => {
+    const sign = String(value?.sign ?? "");
+    const timestamp = String(value?.timestamp ?? "");
+    const age = Math.floor(Date.now() / 1000) - Number(timestamp);
+    if (!/^[a-f0-9]{40}$/i.test(sign) || !/^\d{10}$/.test(timestamp) || age < -30 || age >= 240) return null;
+    return { sign, timestamp };
+  };
+  const jsToken = String(field("jsToken") || window.jsToken || "");
+  const fromPage = signature({ sign: field("sign"), timestamp: field("timestamp") });
+  if (fromPage) return { jsToken, signature: fromPage };
+
+  const url = new URL("/share/tplconfig", location.origin);
+  const current = new URL(shareUrl);
+  const shortID = current.pathname.match(/^\/s\/([\w-]+)\/?$/)?.[1];
+  const initID = current.pathname === "/share/init" ? current.searchParams.get("surl") : null;
+  const surl = shortID || (initID && "1" + initID);
+  if (!surl || !/^[\w-]+$/.test(surl) || current.searchParams.has("linksource")) return { jsToken };
+  url.search = new URLSearchParams({
+    surl,
+    fields: "sign,timestamp",
+    view_mode: "1",
+    channel: "chunlei",
+    web: "1",
+    app_id: "250528",
+    bdstoken: String(field("bdstoken") || window.yunData?.bdstoken || ""),
+    logid: "",
+    clienttype: "0"
+  });
+  const shareID = current.searchParams.get("shareid");
+  const uk = current.searchParams.get("uk");
+  if (shareID && uk) {
+    url.searchParams.set("shareid", shareID);
+    url.searchParams.set("uk", uk);
+  }
+  const baiduid = document.cookie.match(/(?:^|;\s*)BAIDUID=([^;]*)/)?.[1];
+  if (baiduid) {
+    try {
+      url.searchParams.set("logid", btoa(decodeURIComponent(baiduid)));
+    } catch (_) {
+      url.searchParams.set("logid", btoa(baiduid));
+    }
+  }
+  const dpLogId = window.BpDataInstance?.getDpLogId?.();
+  if (dpLogId) url.searchParams.set("dp-logid", String(dpLogId));
+  try {
+    const response = await fetch(url, {
+      credentials: "include",
+      redirect: "error",
+      headers: { "X-Requested-With": "XMLHttpRequest" },
+      signal: AbortSignal.timeout(1800)
+    });
+    if (!response.ok) return { jsToken };
+    const reply = await response.json();
+    if (reply?.errno === 0) return { jsToken, signature: signature(reply.result ?? reply.data) };
+  } catch (_) {
+    // The desktop can still use the cookies and try its own signature source.
+  }
+  return { jsToken };
+}
+
+async function sendNetdiskShare(shareUrl, jsToken, sender) {
   if (!isNetdiskShareUrl(shareUrl)) {
     return { ok: false, error: "不是支持的网盘分享链接" };
   }
-  const cookies = await cookieHeader("https://" + new URL(shareUrl).hostname + "/");
+  const hostname = new URL(shareUrl).hostname;
   const netdisk = { share_url: shareUrl };
+  if (hostname === "pan.baidu.com" && sender.origin === "https://pan.baidu.com" && Number.isInteger(sender.tab?.id)) {
+    try {
+      const [frame] = await chrome.scripting.executeScript({
+        target: { tabId: sender.tab.id, frameIds: [sender.frameId ?? 0] },
+        world: "MAIN",
+        func: readBaiduShareSession,
+        args: [shareUrl]
+      });
+      if (frame?.result?.signature) netdisk.baidu_signature = frame.result.signature;
+      if (frame?.result?.jsToken) jsToken = frame.result.jsToken;
+    } catch (_) {
+      // A closing tab or an older browser may not provide page context.
+    }
+  }
+  const cookies = await cookieHeader("https://" + hostname + "/");
   if (jsToken) netdisk.js_token = jsToken;
   const payload = {
     url: shareUrl,
@@ -418,7 +500,7 @@ function bindBrowser() {
     onDownloadCreated(item).catch(() => {});
   });
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg && msg.type === "download-tab") {
       chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
         const tab = tabs[0];
@@ -433,7 +515,7 @@ function bindBrowser() {
     }
     // v0.1.2 用的是 quickget-baidu，保留兼容一个版本周期。
     if (msg && (msg.type === "quickget-netdisk" || msg.type === "quickget-baidu")) {
-      sendNetdiskShare(String(msg.shareUrl || ""), String(msg.jsToken || "")).then(sendResponse);
+      sendNetdiskShare(String(msg.shareUrl || ""), String(msg.jsToken || ""), sender).then(sendResponse);
       return true;
     }
     if (msg && msg.type === "open-app") {
@@ -458,6 +540,7 @@ if (typeof module !== "undefined") {
   module.exports = {
     isRestoredDownload,
     looksLikeHistoryReplay,
-    shouldIntercept
+    shouldIntercept,
+    readBaiduShareSession
   };
 }
