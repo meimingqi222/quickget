@@ -40,7 +40,22 @@ type NetdiskRequest struct {
 	JSToken string `json:"js_token,omitempty"`
 	// Dir 可选，指定从分享内的某个子目录开始枚举（如 "/示例资料/项目文档"）。
 	Dir string `json:"dir,omitempty"`
+	// Vcode/VcodeStr 是用户输入的图形验证码及配套串：当服务端返回 *CaptchaError
+	// 挑战时，调用方展示图片、收集输入后随下一次请求回传。
+	Vcode    string `json:"vcode,omitempty"`
+	VcodeStr string `json:"vcode_str,omitempty"`
 }
+
+// CaptchaError 表示网盘服务端要求输入图形验证码（风控）。携带验证码材料供上层
+// 展示图片；上层收集用户输入后把它塞进 NetdiskRequest.Vcode/VcodeStr 重试。
+type CaptchaError struct {
+	VcodeStr string // /api/getvcode 返回的 vcode 串（提交答案时作 vcode_str 原样回传）
+	ImgURL   string // 验证码图片地址（genimage）
+	Err      error  // 触发挑战的原始错误
+}
+
+func (e *CaptchaError) Error() string { return e.Err.Error() }
+func (e *CaptchaError) Unwrap() error { return e.Err }
 
 // MarshalJSON 把空 Fids 写成 []：Rust 版读取时不接受 null。
 func (r NetdiskRequest) MarshalJSON() ([]byte, error) {

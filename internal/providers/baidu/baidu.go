@@ -48,6 +48,10 @@ const (
 
 	baiduHost  = "https://pan.baidu.com"
 	baiduAppID = "250528"
+	// baiduErrnoNeedVcode：sharedownload 要求图形验证码（show_msg 多为"验证码输入错误"）。
+	baiduErrnoNeedVcode = -20
+	// baiduErrnoNeedVerify：share/verify 触发风控验证（网页版此时弹验证码框）。
+	baiduErrnoNeedVerify = -62
 	// baiduSaveDir 是转存目录。网页 sharedownload 现在常回密文，登录态改走这条换链。
 	baiduSaveDir = "/QuickGet"
 	// baiduCleanupUA 是清理转存文件时用的浏览器 UA。
@@ -352,10 +356,11 @@ func (s baiduSession) getRawCtx(ctx context.Context, u, referer, cookies string)
 		"X-Requested-With": {"XMLHttpRequest"},
 		"Accept":           {"application/json, text/plain, */*"},
 	}
-	resp, err := s.client.Do(core.Request{Ctx: ctx, URL: u, Header: baiduCookieHeader(h, cookies), Timeout: 20 * time.Second})
+	resp, err := s.client.Do(core.Request{Ctx: ctx, URL: u, Header: baiduCookieHeader(h, core.MergedShareCookies(referer, cookies)), Timeout: 20 * time.Second})
 	if err != nil {
 		return "", fmt.Errorf("请求失败：%v", err)
 	}
+	core.AbsorbShareCookies(referer, resp.Cookies())
 	text, err := resp.Text()
 	if err != nil {
 		return "", fmt.Errorf("读取响应失败：%v", err)
@@ -384,10 +389,11 @@ func (s baiduSession) fetchHTML(u, cookies string) (string, bool) {
 
 func (s baiduSession) fetchHTMLCtx(ctx context.Context, u, cookies string) (string, bool) {
 	h := http.Header{"Accept": {"text/html,application/xhtml+xml"}}
-	resp, err := s.client.Do(core.Request{Ctx: ctx, URL: u, Header: baiduCookieHeader(h, cookies), Timeout: 20 * time.Second})
+	resp, err := s.client.Do(core.Request{Ctx: ctx, URL: u, Header: baiduCookieHeader(h, core.MergedShareCookies(u, cookies)), Timeout: 20 * time.Second})
 	if err != nil {
 		return "", false
 	}
+	core.AbsorbShareCookies(u, resp.Cookies())
 	text, err := resp.Text()
 	if err != nil || !isSuccess(resp.StatusCode) {
 		return "", false
@@ -406,10 +412,11 @@ func (s baiduSession) postFormCtx(ctx context.Context, u, referer, cookies, body
 		"X-Requested-With": {"XMLHttpRequest"},
 		"Content-Type":     {"application/x-www-form-urlencoded"},
 	}
-	resp, err := s.client.Do(core.Request{Ctx: ctx, Method: http.MethodPost, URL: u, Header: baiduCookieHeader(h, cookies), Body: body, Timeout: 30 * time.Second})
+	resp, err := s.client.Do(core.Request{Ctx: ctx, Method: http.MethodPost, URL: u, Header: baiduCookieHeader(h, core.MergedShareCookies(referer, cookies)), Body: body, Timeout: 30 * time.Second})
 	if err != nil {
 		return 0, "", fmt.Errorf("请求失败：%v", err)
 	}
+	core.AbsorbShareCookies(referer, resp.Cookies())
 	text, err := resp.Text()
 	if err != nil {
 		return 0, "", fmt.Errorf("读取响应失败：%v", err)
@@ -460,9 +467,11 @@ func pwdFromURL(raw string) string {
 // verifySharePwd 对带提取码的分享执行 POST /share/verify。验证成功会 Set-Cookie 更新
 // BDCLND（值 = randsk，URL 编码），响应里也带同值的 randsk 字段。返回原始 randsk
 // 供调用方：百分号解码后作 sekey 参数，或原样写入 Cookie 的 BDCLND。
-func (s baiduSession) verifySharePwd(surl, pwd, bdstoken, logid, referer, cookies string) (string, bool) {
+// vcode/vcodeStr 是图形验证码答案与配套串（网页版验证弹窗同款参数）；errno 原样返回
+// 供调用方识别 -62 风控验证码。
+func (s baiduSession) verifySharePwd(surl, pwd, bdstoken, logid, referer, cookies, vcode, vcodeStr string) (string, int64) {
 	if strings.TrimSpace(pwd) == "" {
-		return "", false
+		return "", 0
 	}
 	u := fmt.Sprintf("%s/share/verify?t=%d&surl=%s&channel=chunlei&web=1&app_id=%s", baiduHost, time.Now().UnixMilli(), BaiduEnc(surl), baiduAppID)
 	if bdstoken != "" {
@@ -472,26 +481,121 @@ func (s baiduSession) verifySharePwd(surl, pwd, bdstoken, logid, referer, cookie
 		u += "&logid=" + BaiduEnc(logid)
 	}
 	u += "&clienttype=0"
-	status, text, err := s.postForm(u, referer, cookies, "pwd="+BaiduEnc(pwd)+"&vcode=&vcode_str=")
+	body := "pwd=" + BaiduEnc(pwd)
+	if vcode != "" {
+		body += "&vcode=" + BaiduEnc(vcode) + "&vcode_str=" + BaiduEnc(vcodeStr)
+	} else {
+		body += "&vcode=&vcode_str="
+	}
+	status, text, err := s.postForm(u, referer, cookies, body)
 	switch {
 	case err != nil:
 		logf("百度 share/verify 请求失败：%v", err)
-		return "", false
+		return "", -1
 	case !isSuccess(status):
 		logf("百度 share/verify HTTP %d", status)
-		return "", false
+		return "", -1
 	}
-	logf("百度 share/verify 提交提取码成功（HTTP %d）", status)
 	v, err := decodeJSON(text)
 	if err != nil {
-		return "", false
+		return "", -1
 	}
+	errno, _ := BaiduErrnoOf(v)
 	randsk, _ := v["randsk"].(string)
 	if randsk == "" {
-		return "", false
+		logf("百度 share/verify 未返回 randsk：errno=%d %s", errno, core.TruncateHead(text, 200))
+		return "", errno
 	}
 	logf("百度 share/verify 获取新 randsk")
-	return randsk, true
+	return randsk, 0
+}
+
+// fetchShareVcode 取图形验证码（prod=share，与网页版分享页验证码同源）。
+// 返回的 vcode 串在提交答案时作 vcode_str 原样回传；img 是 genimage 图片地址。
+// 注意每调一次都会生成并废弃上一个码，不可重复拉取。
+func (s baiduSession) fetchShareVcode(ctx context.Context, referer, cookies string) (vcodeStr, imgURL string, err error) {
+	u := fmt.Sprintf("%s/api/getvcode?prod=share&t=%d&channel=chunlei&web=1&app_id=%s&clienttype=0", baiduHost, time.Now().UnixMilli(), baiduAppID)
+	v, err := s.getJSONCtx(ctx, u, referer, cookies)
+	if err != nil {
+		return "", "", err
+	}
+	if errno, _ := BaiduErrnoOf(v); errno != 0 {
+		return "", "", baiduErrnoErrorShow(v, errno)
+	}
+	vcodeStr, _ = JSONAsString(v["vcode"])
+	imgURL, _ = v["img"].(string)
+	if vcodeStr == "" || imgURL == "" {
+		return "", "", errors.New("getvcode 响应缺少 vcode/img")
+	}
+	return vcodeStr, imgURL, nil
+}
+
+// fetchShareCaptcha 取 sharedownload 用的图形验证码：网页版实测走
+// getvcode?prod=pan（非 prod=share/getcaptcha，那是另一套不互通的子系统），
+// 且 query 必须带 bdstoken 与 logid。返回的 img 是完整 genimage 图片地址。
+func (s baiduSession) fetchShareCaptcha(ctx context.Context, referer, cookies, bdstoken, logid string) (vcodeStr, imgURL string, err error) {
+	u := fmt.Sprintf("%s/api/getvcode?prod=pan&t=%d&channel=chunlei&web=1&app_id=%s&clienttype=0", baiduHost, time.Now().UnixMilli(), baiduAppID)
+	if bdstoken != "" {
+		u += "&bdstoken=" + BaiduEnc(bdstoken)
+	}
+	if logid != "" {
+		u += "&logid=" + BaiduEnc(logid)
+	}
+	v, err := s.getJSONCtx(ctx, u, referer, cookies)
+	if err != nil {
+		return "", "", err
+	}
+	if errno, _ := BaiduErrnoOf(v); errno != 0 {
+		return "", "", baiduErrnoErrorShow(v, errno)
+	}
+	vcodeStr, _ = JSONAsString(v["vcode"])
+	imgURL, _ = v["img"].(string)
+	if vcodeStr == "" || imgURL == "" {
+		return "", "", errors.New("getvcode 响应缺少 vcode/img")
+	}
+	return vcodeStr, imgURL, nil
+}
+
+// captchaChallenge 统一构造验证码挑战错误：取新码并包装成 core.CaptchaError。
+// 取码失败时降级为普通错误（原因通常是 Cookie 失效）。
+func (s baiduSession) captchaChallenge(ctx context.Context, referer, cookies string, cause error) error {
+	vcodeStr, img, err := s.fetchShareVcode(ctx, referer, cookies)
+	if err != nil {
+		return fmt.Errorf("需要输入验证码，且获取验证码图片失败：%v", err)
+	}
+	return &core.CaptchaError{VcodeStr: vcodeStr, ImgURL: img, Err: cause}
+}
+
+// captchaChallengeForDownload 为 sharedownload -20 构造挑战：走 prod=pan 的 getvcode 取码。
+func (s baiduSession) captchaChallengeForDownload(ctx context.Context, sess *baiduState, cause error) error {
+	vcodeStr, img, err := s.fetchShareCaptcha(ctx, sess.ShareURL, sess.Cookies, sess.Bdstoken, sess.Logid)
+	if err != nil {
+		return fmt.Errorf("需要输入验证码，且获取验证码图片失败：%v", err)
+	}
+	return &core.CaptchaError{VcodeStr: vcodeStr, ImgURL: img, Err: cause}
+}
+
+// baiduErrnoOfJSON 解析 JSON 响应里的 errno；解析失败返回 -1。
+func baiduErrnoOfJSON(text string) int64 {
+	v, err := decodeJSON(text)
+	if err != nil {
+		return -1
+	}
+	errno, err := BaiduErrnoOf(v)
+	if err != nil {
+		return -1
+	}
+	return errno
+}
+
+// baiduErrnoErrorShow 生成带服务端 show_msg 的错误：百度常把真实原因放在
+// show_msg（如 errno=2 实为"文件已存在"），通用 errno 文案容易误导。
+func baiduErrnoErrorShow(v map[string]any, errno int64) error {
+	msg := BaiduErrnoMessage(errno)
+	if sm, _ := v["show_msg"].(string); sm != "" && !strings.Contains(msg, sm) {
+		msg += "：" + sm
+	}
+	return errors.New(msg)
 }
 
 // fetchBdstoken 取 bdstoken（CSRF）。失败不影响主流程。
@@ -767,7 +871,7 @@ func BaiduParseResponse(text string) ([]core.ResolvedFile, error) {
 	}
 	if errno != 0 {
 		logf("百度 sharedownload errno=%d：%s", errno, core.TruncateHead(text, 400))
-		return nil, BaiduErrnoError(errno)
+		return nil, baiduErrnoErrorShow(v, errno)
 	}
 	if s, ok := v["list"].(string); ok && s != "" {
 		if r := currentBaiduReverse(); r != nil {
@@ -869,7 +973,7 @@ func BaiduParseRawResponse(text string) ([]BaiduShareDownloadItem, error) {
 	}
 	if errno != 0 {
 		logf("百度 sharedownload errno=%d：%s", errno, core.TruncateHead(text, 400))
-		return nil, BaiduErrnoError(errno)
+		return nil, baiduErrnoErrorShow(v, errno)
 	}
 	if s, ok := v["list"].(string); ok && s != "" {
 		if r := currentBaiduReverse(); r != nil {
@@ -928,7 +1032,7 @@ func parseTransferDest(v map[string]any) ([]transferred, error) {
 		return nil, err
 	}
 	if errno != 0 {
-		return nil, BaiduErrnoError(errno)
+		return nil, baiduErrnoErrorShow(v, errno)
 	}
 	var out []transferred
 	for _, arr := range jsonArrays(v, "extra.list", "info", "list") {
@@ -963,7 +1067,7 @@ func parseOwnDlinks(v map[string]any) ([]core.ResolvedFile, error) {
 		return nil, err
 	}
 	if errno != 0 {
-		return nil, BaiduErrnoError(errno)
+		return nil, baiduErrnoErrorShow(v, errno)
 	}
 	var out []core.ResolvedFile
 	for _, arr := range jsonArrays(v, "info", "dlink", "list") {
@@ -1238,7 +1342,7 @@ func BaiduErrnoMessage(errno int64) string {
 	case -6:
 		return "身份验证失败：Cookie 已失效，请重新登录百度账号"
 	case -20:
-		return "今日下载流量已达上限（账号限速额度用完）"
+		return "需要输入验证码（账号触发风控，完成验证码验证后重试）"
 	case -33:
 		return "该分享需要提取码，请先在浏览器里打开并输入提取码"
 	case -70:

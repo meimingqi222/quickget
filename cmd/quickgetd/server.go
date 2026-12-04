@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,18 +30,22 @@ type cachedBaiduSession struct {
 }
 
 type baiduScanSession struct {
-	mu        sync.Mutex
-	id        string
-	provider  string
-	rootName  string
-	shareID   string
-	uk        string
-	status    string // "scanning" | "completed" | "failed" | "cancelled"
-	errMsg    string
-	files     []listedBaiduFile
-	totalSize uint64
-	cancel    context.CancelFunc
-	updatedAt time.Time
+	mu       sync.Mutex
+	id       string
+	provider string
+	rootName string
+	shareID  string
+	uk       string
+	status   string // "scanning" | "completed" | "failed" | "cancelled"
+	errMsg   string
+	// 验证码挑战材料（仅 status=failed 且 needCaptcha 时有效）。
+	needCaptcha bool
+	vcodeStr    string
+	captchaImg  string
+	files       []listedBaiduFile
+	totalSize   uint64
+	cancel      context.CancelFunc
+	updatedAt   time.Time
 }
 
 type server struct {
@@ -124,6 +129,10 @@ type scanBaiduResponse struct {
 	TotalSize  uint64            `json:"total_size"`
 	NextOffset int               `json:"next_offset"`
 	Files      []listedBaiduFile `json:"files"`
+	// NeedCaptcha/VcodeStr/CaptchaImg：扫描被风控要求验证码时携带材料，上层展示收集后重试。
+	NeedCaptcha bool   `json:"need_captcha,omitempty"`
+	VcodeStr    string `json:"vcode_str,omitempty"`
+	CaptchaImg  string `json:"captcha_img,omitempty"`
 }
 
 type providerView struct {
@@ -517,6 +526,63 @@ type resolveBaiduInput struct {
 	ShareID   *string                 `json:"share_id"`
 	UK        *string                 `json:"uk"`
 	Meta      map[string]string       `json:"meta,omitempty"`
+	Vcode     *string                 `json:"vcode,omitempty"`
+	VcodeStr  *string                 `json:"vcode_str,omitempty"`
+}
+
+// captchaResponse 是网盘要求图形验证码时的 428 响应体；img 已转成 data URI，
+// 上层可直接渲染（浏览器 CSP default-src 'self' 下外链图会被拦）。
+type captchaResponse struct {
+	NeedCaptcha bool   `json:"need_captcha"`
+	VcodeStr    string `json:"vcode_str"`
+	CaptchaImg  string `json:"captcha_img"`
+	Error       string `json:"error"`
+}
+
+// writeCaptchaChallenge 把 provider 抛出的 *core.CaptchaError 转成 428 + 图片 data URI。
+// 返回 false 表示 err 不是验证码挑战，调用方走原错误分支。
+func writeCaptchaChallenge(w http.ResponseWriter, err error, shareURL, cookies string) bool {
+	var ce *core.CaptchaError
+	if !errors.As(err, &ce) {
+		return false
+	}
+	resp := captchaResponse{NeedCaptcha: true, VcodeStr: ce.VcodeStr, Error: ce.Err.Error()}
+	// 验证码图片请求同样带上分享会话累计的 Set-Cookie，保持与挑战会话一致。
+	if img := fetchImageDataURL(ce.ImgURL, core.MergedShareCookies(shareURL, cookies)); img != "" {
+		resp.CaptchaImg = img
+	}
+	writeJSON(w, http.StatusPreconditionRequired, resp)
+	return true
+}
+
+// fetchImageDataURL 抓验证码图片并转成 data URI；失败返回空串（上层可降级让用户重试）。
+func fetchImageDataURL(u, cookies string) string {
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", core.DefaultUA())
+	req.Header.Set("Referer", "https://pan.baidu.com/")
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
+	}
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || len(body) == 0 {
+		return ""
+	}
+	ctype := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(ctype, "image/") {
+		ctype = "image/jpeg"
+	}
+	return "data:" + ctype + ";base64," + base64.StdEncoding.EncodeToString(body)
 }
 
 func (s *server) storeBaiduSession(sess *core.ShareEnumResult) string {
@@ -660,6 +726,12 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 	if input.Dir != nil {
 		req.Dir = *input.Dir
 	}
+	if input.Vcode != nil {
+		req.Vcode = *input.Vcode
+	}
+	if input.VcodeStr != nil {
+		req.VcodeStr = *input.VcodeStr
+	}
 
 	var probed *core.ShareEnumResult
 	var err error
@@ -708,6 +780,9 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 		}
 	}
 	if err != nil {
+		if writeCaptchaChallenge(w, err, req.ShareURL, *input.Cookies) {
+			return
+		}
 		writeText(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -807,10 +882,23 @@ func (s *server) startNetdiskScan(w http.ResponseWriter, r *http.Request, defaul
 					scan.status = "cancelled"
 				} else {
 					scan.status = "failed"
-					scan.errMsg = err.Error()
+					var ce *core.CaptchaError
+					if errors.As(err, &ce) {
+						scan.errMsg = ce.Err.Error()
+						scan.needCaptcha = true
+						scan.vcodeStr = ce.VcodeStr
+						scan.captchaImg = fetchImageDataURL(ce.ImgURL, *input.Cookies)
+					} else {
+						scan.errMsg = err.Error()
+					}
 				}
 			} else {
 				scan.status = "completed"
+				if probed.Extra != nil {
+					if warn := probed.Extra["scan_warnings"]; warn != "" {
+						scan.errMsg = warn
+					}
+				}
 			}
 		}
 		scan.mu.Unlock()
@@ -855,17 +943,20 @@ func (s *server) getBaiduScan(w http.ResponseWriter, r *http.Request) {
 	chunk := make([]listedBaiduFile, end-offset)
 	copy(chunk, scan.files[offset:end])
 	resp := scanBaiduResponse{
-		SessionID:  scan.id,
-		Provider:   scan.provider,
-		RootName:   scan.rootName,
-		ShareID:    scan.shareID,
-		UK:         scan.uk,
-		Status:     scan.status,
-		Error:      scan.errMsg,
-		TotalFiles: total,
-		TotalSize:  scan.totalSize,
-		NextOffset: end,
-		Files:      chunk,
+		SessionID:   scan.id,
+		Provider:    scan.provider,
+		RootName:    scan.rootName,
+		ShareID:     scan.shareID,
+		UK:          scan.uk,
+		Status:      scan.status,
+		Error:       scan.errMsg,
+		TotalFiles:  total,
+		TotalSize:   scan.totalSize,
+		NextOffset:  end,
+		Files:       chunk,
+		NeedCaptcha: scan.needCaptcha,
+		VcodeStr:    scan.vcodeStr,
+		CaptchaImg:  scan.captchaImg,
 	}
 	scan.mu.Unlock()
 	writeJSON(w, http.StatusOK, resp)
@@ -884,17 +975,20 @@ func (s *server) cancelBaiduScan(w http.ResponseWriter, r *http.Request) {
 	}
 	cancel := scan.cancel
 	resp := scanBaiduResponse{
-		SessionID:  scan.id,
-		Provider:   scan.provider,
-		RootName:   scan.rootName,
-		ShareID:    scan.shareID,
-		UK:         scan.uk,
-		Status:     scan.status,
-		Error:      scan.errMsg,
-		TotalFiles: len(scan.files),
-		TotalSize:  scan.totalSize,
-		NextOffset: len(scan.files),
-		Files:      []listedBaiduFile{},
+		SessionID:   scan.id,
+		Provider:    scan.provider,
+		RootName:    scan.rootName,
+		ShareID:     scan.shareID,
+		UK:          scan.uk,
+		Status:      scan.status,
+		Error:       scan.errMsg,
+		TotalFiles:  len(scan.files),
+		TotalSize:   scan.totalSize,
+		NextOffset:  len(scan.files),
+		Files:       []listedBaiduFile{},
+		NeedCaptcha: scan.needCaptcha,
+		VcodeStr:    scan.vcodeStr,
+		CaptchaImg:  scan.captchaImg,
 	}
 	scan.mu.Unlock()
 	if cancel != nil {
@@ -1024,6 +1118,12 @@ func (s *server) resolveNetdisk(w http.ResponseWriter, r *http.Request, defaultP
 	if input.Dir != nil {
 		req.Dir = *input.Dir
 	}
+	if input.Vcode != nil {
+		req.Vcode = *input.Vcode
+	}
+	if input.VcodeStr != nil {
+		req.VcodeStr = *input.VcodeStr
+	}
 
 	var files []core.ResolvedFile
 	var err error
@@ -1058,6 +1158,15 @@ func (s *server) resolveNetdisk(w http.ResponseWriter, r *http.Request, defaultP
 				targetFsIDs = append(targetFsIDs, it.FsID)
 			}
 			sess, byFsID = s.snapshotBaiduSession(*input.SessionID, targetFsIDs)
+		}
+		if sess != nil && input.Vcode != nil && *input.Vcode != "" {
+			if sess.Extra == nil {
+				sess.Extra = map[string]string{}
+			}
+			sess.Extra["vcode"] = *input.Vcode
+			if input.VcodeStr != nil {
+				sess.Extra["vcode_str"] = *input.VcodeStr
+			}
 		}
 		if sess != nil {
 			// 用枚举阶段已缓存的 dlink / rel_path 补充目标项。
@@ -1123,6 +1232,9 @@ func (s *server) resolveNetdisk(w http.ResponseWriter, r *http.Request, defaultP
 	}
 
 	if err != nil {
+		if writeCaptchaChallenge(w, err, req.ShareURL, *input.Cookies) {
+			return
+		}
 		writeText(w, http.StatusBadGateway, err.Error())
 		return
 	}
