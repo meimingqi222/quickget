@@ -18,11 +18,16 @@ func OpenPart(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 }
 
-// Preallocate 尽量把 .part 预分配到 size，减少下载过程中的碎片。失败不致命。
+// Preallocate 尽量把 .part 预分配到 size。Linux 上用 fallocate 真实占块
+// （ENOSPC 提前暴露且防碎片）；其余平台退化为 Truncate 稀疏占位。失败不致命。
 func Preallocate(f *os.File, size uint64) {
-	if size > 0 {
-		_ = f.Truncate(int64(size))
+	if size == 0 {
+		return
 	}
+	if err := platform.Fallocate(f, int64(size)); err == nil {
+		return
+	}
+	_ = f.Truncate(int64(size))
 }
 
 // RemovePath 删除文件或目录。不存在就算成功。

@@ -524,6 +524,9 @@ func multiRange(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome {
 	}
 	job.Progress.Reset(already)
 
+	if err := CheckSpaceForPart(job.Part, info.Size); err != nil {
+		return Failed(err.Error())
+	}
 	f, err := OpenPart(job.Part)
 	if err != nil {
 		return Failed(err.Error())
@@ -777,6 +780,9 @@ func singleStream(client *HTTPClient, job *HTTPJob, info RemoteInfo) JobOutcome 
 		offset = resumeFrom
 	}
 
+	if err := CheckSpaceForPart(job.Part, info.Size); err != nil {
+		return Failed(err.Error())
+	}
 	f, err := OpenPart(job.Part)
 	if err != nil {
 		return Failed(err.Error())

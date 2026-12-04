@@ -143,6 +143,10 @@ func DownloadFTP(job FTPJob) JobOutcome {
 		return Failed(err.Error())
 	}
 
+	if err := CheckSpaceForPart(job.Part, size); err != nil {
+		resp.Close()
+		return Failed(err.Error())
+	}
 	f, err := OpenPart(job.Part)
 	if err != nil {
 		resp.Close()

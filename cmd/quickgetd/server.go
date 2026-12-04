@@ -288,6 +288,12 @@ func (s *server) createDownload(w http.ResponseWriter, r *http.Request) {
 		writeText(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// 内核级兜底：目标盘可用空间低于保留线直接拒收（507），
+	// 文件级精确校验在引擎拿到文件大小后由 CheckSpaceForPart 完成。
+	if err := core.CheckSpace(destination, 0); err != nil {
+		writeText(w, http.StatusInsufficientStorage, err.Error())
+		return
+	}
 	if !validFilename(filename) {
 		writeText(w, http.StatusBadRequest, "filename 必须是单个文件名")
 		return
