@@ -1311,9 +1311,11 @@ func BaiduResolveBatch(ctx context.Context, res *core.ShareEnumResult, items []c
 		itemByFsID[it.FsID] = it
 	}
 
-	// sdBlocked 记忆 sharedownload 已触发验证码风控：本批剩余 chunk 直接走转存，
-	// 不再每次先撞一次必败的 sharedownload 白耗风控计数。
-	sdBlocked := false
+	// 目录整树换链：needResolve 按顶层目录归组，每组一次 sharedownload 拿回整棵
+	// 子树直链（网页"文件夹整体下载"同款，fid=目录+path_list）。巨型文件夹从数百次
+	// 调用降到顶层目录数次，风控期验证码次数同步摊薄；剩余未覆盖项走叶子批通道。
+	needResolve = s.resolveViaTopDirs(ctx, sess, needResolve, itemByFsID, &out)
+
 	for start := 0; start < len(needResolve); start += baiduResolveBatchSize {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1325,25 +1327,18 @@ func BaiduResolveBatch(ctx context.Context, res *core.ShareEnumResult, items []c
 			fids = append(fids, it.FsID)
 		}
 
-		var resolved []core.ResolvedFile
-		var err error
-		if sdBlocked && HasBDUSS(sess.Cookies) {
-			resolved, err = s.resolveChunkViaTransfer(ctx, sess, chunk)
-		} else {
-			resolved, err = s.resolveChunkViaShareDownload(ctx, sess, fids)
-			if err != nil && HasBDUSS(sess.Cookies) {
-				// 转存是另一条接口、不共享 sharedownload 的风控计数：sharedownload 被风控
-				// （含验证码挑战）时先试转存，大概率能全自动绕开挑战；转存也失败再
-				// 把原始错误（验证码挑战）上抛给用户作答。
-				var ce *core.CaptchaError
-				if errors.As(err, &ce) {
-					sdBlocked = true
-				}
-				logf("百度批量 sharedownload 失败（%d 个文件）：%v，回退分批转存", len(fids), err)
-				if tResolved, terr := s.resolveChunkViaTransfer(ctx, sess, chunk); terr == nil {
-					resolved, err = tResolved, nil
-				}
+		resolved, err := s.resolveChunkViaShareDownload(ctx, sess, fids, nil)
+		if err != nil {
+			// 验证码挑战直接上抛给用户作答；海量文件下往用户网盘批量转存并不合理，
+			// 其余错误（sign 过期、限流等）才有转存兜底的价值。
+			var ce *core.CaptchaError
+			if errors.As(err, &ce) {
+				return nil, err
 			}
+		}
+		if err != nil && HasBDUSS(sess.Cookies) {
+			logf("百度批量 sharedownload 失败（%d 个文件）：%v，回退分批转存", len(fids), err)
+			resolved, err = s.resolveChunkViaTransfer(ctx, sess, chunk)
 		}
 		if err != nil {
 			return nil, err
@@ -1379,8 +1374,172 @@ func BaiduResolveBatch(ctx context.Context, res *core.ShareEnumResult, items []c
 	return out, nil
 }
 
+// resolveViaTopDirs 用"文件夹整体下载"式 sharedownload（fid=顶层目录 + path_list）整树换链：
+// 一次调用拿回整棵子树的 dlink，与官方客户端一致。命中的文件追加进 out（含子树内
+// 未请求的多余文件——上层按 fs_id 缓存，后续换链窗口直接命中免调用），返回仍需
+// 按叶子 fid 处理的剩余项。任何一步失败都安全退化到叶子批通道。
+func (s baiduSession) resolveViaTopDirs(ctx context.Context, sess *baiduState, needResolve []core.ShareEnumItem, itemByFsID map[string]core.ShareEnumItem, out *[]core.ResolvedFile) []core.ShareEnumItem {
+	if len(needResolve) == 0 || len(sess.TopFiles) == 0 {
+		return needResolve
+	}
+	dirs := map[string]ShareFile{} // 服务端路径前缀 -> 目录
+	for _, tf := range sess.TopFiles {
+		if tf.IsDir && tf.FsID != "" {
+			if p := cleanShareDir(tf.Path); p != "" {
+				dirs[p] = tf
+			}
+		}
+	}
+	if len(dirs) == 0 {
+		return needResolve
+	}
+	// 按 ServerPath 前缀归入顶层目录；根级文件与 ServerPath 缺失项进 leftover。
+	groups := map[string][]int{}
+	var leftover []core.ShareEnumItem
+	for i, it := range needResolve {
+		sp := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(it.ServerPath), `\`, "/"), "/")
+		matched := false
+		for p := range dirs {
+			if sp == p || strings.HasPrefix(sp, p+"/") {
+				groups[p] = append(groups[p], i)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			leftover = append(leftover, it)
+		}
+	}
+	// 一项都没有归组（如 ServerPath 全空）时整体原样返回，避免徒劳调用。
+	if len(groups) == 0 {
+		return needResolve
+	}
+	for p, idxs := range groups {
+		dir := dirs[p]
+		items, err := s.resolveDirViaShareDownload(ctx, sess, dir)
+		if err != nil {
+			logf("百度目录整树 sharedownload 失败（%s）：%v，退回叶子批通道", p, err)
+			for _, i := range idxs {
+				leftover = append(leftover, needResolve[i])
+			}
+			continue
+		}
+		byFsID := make(map[string]BaiduShareDownloadItem, len(items))
+		for _, it := range items {
+			if !it.IsDir && strings.HasPrefix(it.Dlink, "http") {
+				byFsID[it.FsID] = it
+			}
+		}
+		expiresAt := time.Now().Unix() + baiduDlinkValidSecs
+		covered := map[string]bool{}
+		for _, i := range idxs {
+			want := needResolve[i]
+			if raw, ok := byFsID[want.FsID]; ok {
+				covered[want.FsID] = true
+				*out = append(*out, core.ResolvedFile{
+					Dlink:        raw.Dlink,
+					Filename:     want.Name,
+					Size:         want.Size,
+					FsID:         want.FsID,
+					RelPath:      want.RelPath,
+					NeedsCookies: BaiduCredentialURL(raw.Dlink),
+					ExpiresAt:    expiresAt,
+				})
+			} else {
+				leftover = append(leftover, want)
+			}
+		}
+		// 子树内其余文件一并回吐 dlink，后续窗口的换链请求直接命中缓存。
+		for fsID, raw := range byFsID {
+			if covered[fsID] {
+				continue
+			}
+			var relPath, name string
+			if it, ok := itemByFsID[fsID]; ok {
+				relPath, name = it.RelPath, it.Name
+			} else {
+				norm := normalizeStreamItem(core.ShareEnumItem{
+					FsID:       fsID,
+					Name:       raw.Name,
+					ServerPath: raw.Path,
+					Size:       raw.Size,
+				}, sess.BasePrefix, map[string]int{})
+				relPath, name = norm.RelPath, norm.Name
+			}
+			*out = append(*out, core.ResolvedFile{
+				Dlink:        raw.Dlink,
+				Filename:     name,
+				Size:         raw.Size,
+				FsID:         fsID,
+				RelPath:      relPath,
+				NeedsCookies: BaiduCredentialURL(raw.Dlink),
+				ExpiresAt:    expiresAt,
+			})
+		}
+	}
+	return leftover
+}
+
+// resolveDirViaShareDownload 对单个目录 fid 调 sharedownload（带 path_list），拿回整棵子树原始条目。
+// 与网页版选中文件夹点下载是同一请求形态。
+func (s baiduSession) resolveDirViaShareDownload(ctx context.Context, sess *baiduState, dir ShareFile) ([]BaiduShareDownloadItem, error) {
+	var lastErr error
+	for attempt := range 2 {
+		if attempt > 0 {
+			sess.SignAt = 0
+		}
+		if err := s.ensureFreshSign(ctx, sess); err != nil {
+			return nil, err
+		}
+		dlURL := baiduHost + "/api/sharedownload?" + baiduRequestQueryFull(sess.Sign, sess.Timestamp, sess.Bdstoken, sess.Logid, sess.JSToken)
+		fids := []string{dir.FsID}
+		var body string
+		var err error
+		if r := currentBaiduReverse(); r != nil {
+			body, err = r.FormBodyEncrypted(sess.Timestamp, sess.UK, sess.ShareID, fids, sess.Sekey)
+		} else {
+			body, err = BaiduFormBody(sess.Timestamp, sess.UK, sess.ShareID, fids, sess.Sekey)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if p := cleanShareDir(dir.Path); p != "" {
+			body += "&path_list=" + BaiduEnc(jsonText([]string{p}))
+		}
+		if sess.Vcode != "" {
+			body += "&vcode_input=" + BaiduEnc(sess.Vcode) + "&vcode_str=" + BaiduEnc(sess.VcodeStr)
+		}
+		status, text, err := s.postFormCtx(ctx, dlURL, sess.ShareURL, sess.Cookies, body)
+		if err != nil {
+			return nil, err
+		}
+		if !isSuccess(status) {
+			lastErr = fmt.Errorf("sharedownload HTTP %d", status)
+			continue
+		}
+		if errno := baiduErrnoOfJSON(text); errno == baiduErrnoNeedVcode {
+			sess.Vcode, sess.VcodeStr = "", ""
+			return nil, s.captchaChallengeForDownload(ctx, sess, errors.New("百度要求输入图形验证码"))
+		}
+		items, err := BaiduParseRawResponse(text)
+		if err == nil && len(items) > 0 {
+			return items, nil
+		}
+		lastErr = err
+		if err != nil && strings.Contains(err.Error(), "sign") {
+			continue
+		}
+		break
+	}
+	if lastErr == nil {
+		lastErr = errors.New("sharedownload 返回空文件列表")
+	}
+	return nil, lastErr
+}
+
 // resolveChunkViaShareDownload 单批调用 sharedownload；若因 sign 过期返回 errno=2，刷新 tplconfig 重试一次。
-func (s baiduSession) resolveChunkViaShareDownload(ctx context.Context, sess *baiduState, fids []string) ([]core.ResolvedFile, error) {
+// paths 非空时附带 path_list（目录整树下载形态）。
+func (s baiduSession) resolveChunkViaShareDownload(ctx context.Context, sess *baiduState, fids, paths []string) ([]core.ResolvedFile, error) {
 	var lastErr error
 	for attempt := range 2 {
 		if attempt > 0 {
@@ -1399,6 +1558,9 @@ func (s baiduSession) resolveChunkViaShareDownload(ctx context.Context, sess *ba
 		}
 		if err != nil {
 			return nil, err
+		}
+		if len(paths) > 0 {
+			body += "&path_list=" + BaiduEnc(jsonText(paths))
 		}
 		if sess.Vcode != "" {
 			// 图形验证码答案：与网页版实测一致，仅表单带 vcode_input + vcode_str。

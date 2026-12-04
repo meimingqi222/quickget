@@ -1181,6 +1181,9 @@ func (s *server) resolveNetdisk(w http.ResponseWriter, r *http.Request, defaultP
 					if targetItems[i].Size == 0 {
 						targetItems[i].Size = cached.Size
 					}
+					if targetItems[i].ServerPath == "" {
+						targetItems[i].ServerPath = cached.ServerPath
+					}
 					targetItems[i].Dlink = cached.Dlink
 					targetItems[i].ExpiresAt = cached.ExpiresAt
 				}
