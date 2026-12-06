@@ -105,5 +105,18 @@
     document.documentElement.appendChild(btn);
   }
 
-  ensureButton();
+  // 115 系列的 content script 匹配面较宽（115.com/*），只在分享页或带 cid 的网盘页显示按钮，
+  // 避免污染首页/聊天/生活等无关页面。百度/夸克本身只匹配分享路径，不受影响。
+  function is115RelevantPage() {
+    const host = location.hostname.toLowerCase();
+    if (host !== "115.com" && host !== "115cdn.com" && host !== "www.115.com" && host !== "www.115cdn.com") return true;
+    if (/^\/s\/[\w-]+/.test(location.pathname)) return true;
+    if (location.pathname.startsWith("/storage/allfiles")) return true;
+    if (new URLSearchParams(location.search).has("cid")) return true;
+    return false;
+  }
+
+  if (is115RelevantPage()) {
+    ensureButton();
+  }
 })();

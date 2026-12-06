@@ -4,5 +4,6 @@ package all
 
 import (
 	_ "github.com/meimingqi222/quickget/internal/providers/baidu"
+	_ "github.com/meimingqi222/quickget/internal/providers/pan115"
 	_ "github.com/meimingqi222/quickget/internal/providers/quark"
 )

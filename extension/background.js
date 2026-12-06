@@ -186,7 +186,11 @@ async function sendJob(partial, tab, cookieUrl, notify) {  const url = partial.u
 // 新增支持一家网盘：往 NETDISK_SITES 加一条记录 + manifest.json 的 content_scripts.matches 即可。
 const NETDISK_SITES = [
   { id: "baidu", hosts: ["pan.baidu.com"], cookieDomain: "baidu.com" },
-  { id: "quark", hosts: ["pan.quark.cn"], cookieDomain: "quark.cn" }
+  { id: "quark", hosts: ["pan.quark.cn"], cookieDomain: "quark.cn" },
+  // 115 分享页在 115cdn.com/s/<code>（115.com/s/xxx 会跳转过去），提取码在 URL 的 ?password= 里；
+  // 个人网盘页 115.com 带 cid 参数时也可整目录交给 QuickGet。cookieDomain 取 115.com 覆盖登录态。
+  { id: "115", hosts: ["115cdn.com", "www.115cdn.com"], cookieDomain: "115.com" },
+  { id: "115", hosts: ["115.com", "www.115.com"], cookieDomain: "115.com" }
 ];
 
 function findNetdiskSite(url) {

@@ -28,7 +28,11 @@
       "matches": [
         "https://pan.baidu.com/s/*",
         "https://pan.baidu.com/share/*",
-        "https://pan.quark.cn/s/*"
+        "https://pan.quark.cn/s/*",
+        "https://115.com/s/*",
+        "https://115cdn.com/s/*",
+        "https://115.com/*",
+        "https://115cdn.com/*"
       ],
       "js": ["netdisk_content.js"],
       "run_at": "document_idle"
