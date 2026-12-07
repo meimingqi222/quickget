@@ -245,7 +245,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeText(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = io.WriteString(w, msg)
+	// 出口脱敏：错误里可能带客户端 Go http 错误拼出的完整 URL（含 sign 等凭证）。
+	_, _ = io.WriteString(w, core.ScrubURLs(msg))
 }
 
 // readBody 读取至多 limit 字节的请求体；超限或读取失败返回 false 并写好 400。
@@ -352,6 +353,12 @@ func (s *server) createDownload(w http.ResponseWriter, r *http.Request) {
 		task.Cookies = strings.TrimSpace(*input.Cookies)
 	}
 	entry := &downloadEntry{task: task, progress: core.NewLiveProgress(0, task.Size), control: core.NewControl()}
+	// 恢复（暂停后继续）时 .part 里可能已有大量已验证字节：建单即上报，
+	// 否则上层轮询会先把进度显示成 0，看起来像"从 1% 重下"。
+	// 文件夹任务里每个文件各自建单，因此同样生效。
+	if baseline := core.ResumeBaseline(task.PartPath(), task.MetaPath(), task.URL, task.Size, filename); baseline > 0 {
+		entry.progress.SetDownloaded(baseline)
+	}
 	now := time.Now().Unix()
 	s.mu.Lock()
 	if len(s.downloads) > 512 {
@@ -675,7 +682,7 @@ func writeCaptchaChallenge(w http.ResponseWriter, err error, shareURL, cookies, 
 	if !errors.As(err, &ce) {
 		return false
 	}
-	resp := captchaResponse{NeedCaptcha: true, VcodeStr: ce.VcodeStr, CaptchaKind: ce.Kind, CaptchaStage: stage, Error: ce.Err.Error()}
+	resp := captchaResponse{NeedCaptcha: true, VcodeStr: ce.VcodeStr, CaptchaKind: ce.Kind, CaptchaStage: stage, Error: core.ScrubURLs(ce.Err.Error())}
 	// 验证码图片请求同样带上分享会话累计的 Set-Cookie，保持与挑战会话一致。
 	if img := fetchImageDataURL(ce.ImgURL, core.MergedShareCookies(shareURL, cookies)); img != "" {
 		resp.CaptchaImg = img

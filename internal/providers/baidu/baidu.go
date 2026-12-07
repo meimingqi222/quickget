@@ -53,6 +53,9 @@ const (
 func init() {
 	core.RegisterProvider(Baidu{})
 	core.RegisterDirectURLRule("baidu", func(rawURL string) (string, uint64, bool) {
+		if u, err := url.Parse(rawURL); err == nil && strings.HasSuffix(strings.ToLower(u.Hostname()), ".baidupcs.com") {
+			return baiduLocatedownloadUA, BaiduPCSPartSize, true
+		}
 		if IsBaiduPCSURL(rawURL) {
 			return BaiduPCSUA, BaiduPCSPartSize, true
 		}
@@ -185,8 +188,15 @@ func (Baidu) DownloadOptions(file core.ResolvedFile, rawCookies, shareURL, defau
 	if file.NeedsCookies && BaiduCredentialURL(file.Dlink) {
 		dlCookies = SelectBaiduCookies(rawCookies)
 	}
+	ua := BaiduPCSUA
+	// locatedownload 返回的是 CDN 裸链；官方客户端生成与下载都用同一个 P2SP UA，
+	// 且抓包中数据面不再携带 Cookie。sharedownload 的 d.pcs.baidu.com 跳转链仍走旧安卓 UA。
+	if u, err := url.Parse(file.Dlink); err == nil && strings.HasSuffix(strings.ToLower(u.Hostname()), ".baidupcs.com") {
+		ua = baiduLocatedownloadUA
+		dlCookies = ""
+	}
 	return core.HTTPDownloadOptions{
-		UA:          BaiduPCSUA,
+		UA:          ua,
 		Cookies:     dlCookies,
 		Referer:     shareURL,
 		MaxPartSize: BaiduPCSPartSize,
@@ -227,6 +237,62 @@ func jsonText(v any) string {
 }
 
 // SelectBaiduCookies 只保留解析需要的 Cookie，避免整段头因个别非法值被丢弃。
+// dedupeBaiduCookies 按 Cookie 名去重，后者覆盖前者。百度账号接口会按重复
+// Cookie 的出现顺序选值；原始 Cookie 常有两个不同 STOKEN，若不折叠，旧值一旦
+// 排在后面就会导致 errno=-6。Cookie 头无法表达 domain/path，重复同名本来就不该发送。
+func dedupeBaiduCookies(raw string) string {
+	var order []string
+	values := make(map[string]string)
+	for _, part := range strings.Split(raw, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, _, _ := strings.Cut(part, "=")
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := values[name]; !ok {
+			order = append(order, name)
+		}
+		values[name] = part
+	}
+	out := make([]string, 0, len(order))
+	for _, name := range order {
+		out = append(out, values[name])
+	}
+	return strings.Join(out, "; ")
+}
+
+// normalizeBaiduBFESSCookies 保证 BAIDUID_BFESS/BDUSS_BFESS 成对出现。
+// 实测 api/list 等账号接口只带其中一个会返回 errno=-6；全不带或成对带都正常。
+// 分享页重定向合并 Set-Cookie 时可能出现只刷新/只收到其中一个的中间态。
+func normalizeBaiduBFESSCookies(raw string) string {
+	parts := strings.Split(raw, ";")
+	hasID, hasBDUSS := false, false
+	for _, part := range parts {
+		name, _, _ := strings.Cut(strings.TrimSpace(part), "=")
+		if name == "BAIDUID_BFESS" {
+			hasID = true
+		} else if name == "BDUSS_BFESS" {
+			hasBDUSS = true
+		}
+	}
+	if hasID == hasBDUSS {
+		return strings.TrimSpace(raw)
+	}
+	out := parts[:0]
+	for _, part := range parts {
+		name, _, _ := strings.Cut(strings.TrimSpace(part), "=")
+		if name == "BAIDUID_BFESS" || name == "BDUSS_BFESS" {
+			continue
+		}
+		out = append(out, part)
+	}
+	return strings.Join(out, ";")
+}
+
 func SelectBaiduCookies(raw string) string {
 	var kept []string
 	for _, pair := range strings.Split(raw, ";") {
@@ -243,7 +309,7 @@ func SelectBaiduCookies(raw string) string {
 			}
 		}
 	}
-	return strings.Join(kept, "; ")
+	return normalizeBaiduBFESSCookies(dedupeBaiduCookies(strings.Join(kept, "; ")))
 }
 
 func baiduCookieHeader(h http.Header, cookies string) http.Header {
@@ -262,6 +328,48 @@ func baiduCookieHeader(h http.Header, cookies string) http.Header {
 	return h
 }
 
+// baiduCookieShape 只输出 Cookie 名称/数量/长度/重复值一致性，用于诊断 errno=-6；
+// 绝不输出 Cookie 值或可被反推的签名材料。
+func baiduCookieShape(cookies string) string {
+	type stat struct {
+		count    int
+		lengths  []int
+		sameVals bool
+		firstVal string
+	}
+	order := []string{"BAIDUID", "BAIDUID_BFESS", "BDUSS", "BDUSS_BFESS", "STOKEN", "BDCLND", "PANWEB"}
+	stats := map[string]*stat{}
+	for _, part := range strings.Split(cookies, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, value, _ := strings.Cut(part, "=")
+		st := stats[name]
+		if st == nil {
+			st = &stat{sameVals: true, firstVal: value}
+			stats[name] = st
+		} else if st.firstVal != value {
+			st.sameVals = false
+		}
+		st.count++
+		st.lengths = append(st.lengths, len(value))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "total=%d", len(cookies))
+	for _, name := range order {
+		st := stats[name]
+		if st == nil {
+			continue
+		}
+		fmt.Fprintf(&b, " %s=x%d len=%v", name, st.count, st.lengths)
+		if st.count > 1 {
+			fmt.Fprintf(&b, " same=%t", st.sameVals)
+		}
+	}
+	return b.String()
+}
+
 func baiduCookieNamed(cookies, name string) bool {
 	for _, pair := range strings.Split(cookies, ";") {
 		key, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
@@ -273,6 +381,7 @@ func baiduCookieNamed(cookies, name string) bool {
 }
 
 func mergeBaiduJarCookies(base string, jar []*http.Cookie) string {
+	base = normalizeBaiduBFESSCookies(dedupeBaiduCookies(base))
 	if len(jar) == 0 {
 		return base
 	}
@@ -303,7 +412,7 @@ func mergeBaiduJarCookies(base string, jar []*http.Cookie) string {
 		seen[c.Name] = true
 		out = append(out, c.Name+"="+c.Value)
 	}
-	return strings.Join(out, "; ")
+	return normalizeBaiduBFESSCookies(dedupeBaiduCookies(strings.Join(out, "; ")))
 }
 
 func (s baiduSession) mergedCookies(rawURL, referer, cookies string) string {
@@ -666,19 +775,39 @@ func (s baiduSession) fetchBdstoken(referer, cookies string) string {
 			logf("百度 bdstoken 从分享页 yunData 提取成功")
 			return token
 		}
+		logf("百度 bdstoken：分享页 HTML 已获取但未提取到字段（bytes=%d）", len(html))
+	} else {
+		logf("百度 bdstoken：分享页 HTML 获取失败")
 	}
 	// 回退：gettemplatevariable 接口（需登录态）。
 	u := baiduHost + "/api/gettemplatevariable?clienttype=0&web=1&app_id=" + baiduAppID + "&fields=%5B%22bdstoken%22%5D"
 	v, err := s.getJSON(u, referer, cookies)
 	if err != nil {
-		return ""
-	}
-	for _, key := range []string{"data", "result"} {
-		if m, ok := v[key].(map[string]any); ok {
-			if t, ok := m["bdstoken"].(string); ok && t != "" {
-				return t
+		logf("百度 bdstoken：gettemplatevariable 失败：%v", err)
+	} else {
+		for _, key := range []string{"data", "result"} {
+			if m, ok := v[key].(map[string]any); ok {
+				if t, ok := m["bdstoken"].(string); ok && t != "" {
+					logf("百度 bdstoken 从 gettemplatevariable 提取成功")
+					return t
+				}
 			}
 		}
+		errno, _ := BaiduErrnoOf(v)
+		_, hasData := v["data"].(map[string]any)
+		_, hasResult := v["result"].(map[string]any)
+		logf("百度 bdstoken：gettemplatevariable 未返回字段（errno=%d data=%t result=%t）", errno, hasData, hasResult)
+	}
+	// 最后回退到网盘首页 HTML。分享页字段偶尔为空或页面结构变化时，
+	// disk/main 仍会在 yunData/模板数据中给出同一个 CSRF token。
+	if html, ok := s.fetchHTML(baiduHost+"/disk/main", cookies); ok {
+		if token, ok := bdstokenFromHTML(html); ok {
+			logf("百度 bdstoken 从 disk/main 提取成功")
+			return token
+		}
+		logf("百度 bdstoken：disk/main HTML 已获取但未提取到字段（bytes=%d）", len(html))
+	} else {
+		logf("百度 bdstoken：disk/main HTML 获取失败")
 	}
 	return ""
 }
@@ -1080,6 +1209,12 @@ func queryWithToken(base, bdstoken string) string {
 // BaiduDeleteFiles 删除网盘里的文件/目录，用于下载完成后清理转存的临时文件。
 // 失败会返回错误，让调用方保留任务里的清理信息并在下次启动时重试。
 func BaiduDeleteFiles(cookies string, paths []string) error {
+	return BaiduDeleteFilesWithToken(cookies, paths, "")
+}
+
+// BaiduDeleteFilesWithToken 与 BaiduDeleteFiles 相同，但允许调用方传入刚完成
+// 转存的 bdstoken，避免每个文件都重新探测 CSRF token。
+func BaiduDeleteFilesWithToken(cookies string, paths []string, token string) error {
 	if len(paths) == 0 {
 		return nil
 	}
@@ -1090,22 +1225,67 @@ func BaiduDeleteFiles(cookies string, paths []string) error {
 		return fmt.Errorf("构建 client 失败：%v", err)
 	}
 	s := baiduSession{client}
-	bdstoken := s.fetchBdstoken(baiduHost, trimmed)
-	u := queryWithToken(baiduHost+"/api/filemanager?opera=delete&async=0&onnest=fail&channel=chunlei&clienttype=0&web=1&app_id="+baiduAppID, bdstoken)
-	v, err := s.postJSON(u, baiduHost, trimmed, "filelist="+BaiduEnc(jsonText(paths)))
-	if err != nil {
-		logf("百度清理失败：%v", err)
-		return err
+	bdstoken := strings.TrimSpace(token)
+	if bdstoken == "" {
+		bdstoken = s.fetchBdstoken(baiduHost+"/disk/main", trimmed)
 	}
-	errno, err := BaiduErrnoOf(v)
-	if err != nil {
-		return err
+	// 官方网页抓包删除目录使用 async=2：服务端异步执行，接口立即返回 taskid。
+	// async=0 会等待递归删除完成；转存批量文件较多时容易 30s 超时，留下孤儿目录。
+	u := queryWithToken(baiduHost+"/api/filemanager?opera=delete&async=2&onnest=fail&newVerify=1&channel=chunlei&clienttype=0&web=1&app_id="+baiduAppID, bdstoken)
+	h := http.Header{
+		"User-Agent":   {"netdisk;12.24.6;piano;android-android;16;JSbridge4.4.0;jointBridge;1.1.0"},
+		"Referer":      {"https://yun.baidu.com/disk/main"},
+		"Origin":       {"https://pan.baidu.com"},
+		"Content-Type": {"application/x-www-form-urlencoded; charset=UTF-8"},
 	}
-	logf("百度清理 %d 个文件：errno=%d", len(paths), errno)
-	if errno != 0 {
-		return BaiduErrnoError(errno)
+	body := "filelist=" + BaiduEnc(jsonText(paths))
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			logf("百度清理瞬时失败，第 %d 次重试", attempt+1)
+			time.Sleep(time.Duration(500*(attempt+1)) * time.Millisecond)
+		}
+		resp, err := s.client.Do(core.Request{Method: http.MethodPost, URL: u, Header: baiduCookieHeader(h, trimmed), Body: body, Timeout: 15 * time.Second})
+		if err != nil {
+			lastErr = err
+			if isBaiduTransientNetworkErr(err) {
+				continue
+			}
+			logf("百度清理失败：%v", err)
+			return err
+		}
+		text, err := resp.Text()
+		if err != nil {
+			lastErr = err
+			if isBaiduTransientNetworkErr(err) {
+				continue
+			}
+			logf("百度清理失败：%v", err)
+			return err
+		}
+		if !isSuccess(resp.StatusCode) {
+			lastErr = fmt.Errorf("百度清理 HTTP %d", resp.StatusCode)
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+				continue
+			}
+			return lastErr
+		}
+		v, err := decodeJSON(text)
+		if err != nil {
+			return err
+		}
+		errno, err := BaiduErrnoOf(v)
+		if err != nil {
+			return err
+		}
+		logf("百度清理 %d 个文件：errno=%d", len(paths), errno)
+		if errno != 0 {
+			return BaiduErrnoError(errno)
+		}
+		return nil
 	}
-	return nil
+	logf("百度清理失败：%v", lastErr)
+	return lastErr
 }
 
 // BaiduErrnoMessage 给常见 errno 可读解释；没收录的原样带出数字。
@@ -1123,6 +1303,8 @@ func BaiduErrnoMessage(errno int64) string {
 		return "需要输入验证码（账号触发风控，完成验证码验证后重试）"
 	case -33:
 		return "该分享需要提取码，请先在浏览器里打开并输入提取码"
+	case -21:
+		return "分享已失效或被下架（share/list errno=-21，请让分享者重新分享）"
 	case -70:
 		return "分享者账号异常，分享不可用"
 	case 105:

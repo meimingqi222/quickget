@@ -51,7 +51,7 @@ func logf(format string, args ...any) {
 	if f == nil {
 		return
 	}
-	line := fmt.Sprintf("[%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
+	line := fmt.Sprintf("[%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), ScrubURLs(fmt.Sprintf(format, args...)))
 	logMu.Lock()
 	_, _ = f.WriteString(line)
 	logMu.Unlock()

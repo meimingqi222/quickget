@@ -11,6 +11,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -550,26 +552,157 @@ func retargetDest(dest, part, meta, clean string) (string, string, string) {
 	return path, path + ".part", path + ".qg.json"
 }
 
+// baiduResumeFileKeys 返回该直链可用的候选文件身份键（内容键优先，fid 兜底）。
+//
+// 稳定性分级（实测 2026-12）：
+//   - 路径段 /file/<key> 是文件的内容键：跨 CDN host、跨多次 locatedownload 都不变；
+//   - URL 的 fid=<uk>-<appid>-<fs_id> 只在 sharedownload 链路稳定；走「转存 + locatedownload」
+//     时每次换链都会生成新的转存副本，fs_id 随之变化，fid 不再稳定；
+//   - vuk 是账号身份，避免跨账号同内容误配。
+//
+// 两个键都保留：内容键能覆盖转存链路，fid 覆盖旧的 sharedownload 直链。
+func baiduResumeFileKeys(raw string) []string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return nil
+	}
+	if !isBaiduCDNHost(strings.ToLower(u.Hostname())) {
+		return nil
+	}
+	vuk := strings.TrimSpace(u.Query().Get("vuk"))
+	var keys []string
+	if key := baiduPathContentKey(u.Path); key != "" {
+		keys = append(keys, "path:"+key+"|"+vuk)
+	}
+	if fid := strings.TrimSpace(u.Query().Get("fid")); fid != "" {
+		keys = append(keys, "fid:"+fid+"|"+vuk)
+	}
+	return keys
+}
+
+// baiduResumeFileKey 返回首个身份键（内容键优先），供日志与判定使用。
+func baiduResumeFileKey(raw string) string {
+	if keys := baiduResumeFileKeys(raw); len(keys) > 0 {
+		return keys[0]
+	}
+	return ""
+}
+
+func isBaiduCDNHost(host string) bool {
+	return host == "baidupcs.com" || strings.HasSuffix(host, ".baidupcs.com") ||
+		host == "baidu.com" || strings.HasSuffix(host, ".baidu.com")
+}
+
+// baiduPathContentKey 从 /file/<key> 里取内容键；不同 CDN 节点这个键不变。
+func baiduPathContentKey(p string) string {
+	const marker = "/file/"
+	i := strings.Index(p, marker)
+	if i < 0 {
+		return ""
+	}
+	key := p[i+len(marker):]
+	if j := strings.IndexByte(key, '/'); j >= 0 {
+		key = key[:j]
+	}
+	return strings.TrimSpace(key)
+}
+
+func sameResumeURL(oldURL, newURL string) bool {
+	if URLIdentity(oldURL) == URLIdentity(newURL) {
+		return true
+	}
+	oldKeys, newKeys := baiduResumeFileKeys(oldURL), baiduResumeFileKeys(newURL)
+	for _, a := range oldKeys {
+		for _, b := range newKeys {
+			if a == b {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ResumeBaseline 返回 .part 中已验证可续传的字节数。
+//
+// 供上层在恢复任务时立刻上报进度：否则新建的下载任务会从 0 起报，
+// 界面会从 60% 掉回 0%/1%，看起来像从头重下（实际磁盘仍在续传）。
+// 文件夹任务里每个文件是独立 job，各自计算、互不影响。
+func ResumeBaseline(partPath, metaPath, url string, size uint64, destName string) uint64 {
+	if size == 0 || !exists(partPath) {
+		return 0
+	}
+	text, err := os.ReadFile(metaPath)
+	if err != nil {
+		return 0
+	}
+	var meta ResumeMeta
+	if json.Unmarshal(text, &meta) != nil || meta.Size != size || !sameResumeURL(meta.URL, url) {
+		return 0
+	}
+	expectZip := filenameLooksZip(destName)
+	var done uint64
+	for i := range meta.Parts {
+		p := &meta.Parts[i]
+		p.Done = trustedDone(partPath, p.Start, p.Done, expectZip && p.Start == 0)
+		done += p.Done
+	}
+	return done
+}
+
+func shortHash(s string) string {
+	if s == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])[:8]
+}
+
 func loadResume(path, partPath, url string, size uint64, etag, destName string) (ResumeMeta, bool) {
 	if !exists(partPath) {
+		logf("HTTP 续传未启用：缺少 .part（%s）", destName)
 		return ResumeMeta{}, false
 	}
 	text, err := os.ReadFile(path)
 	if err != nil {
+		logf("HTTP 续传未启用：读不到 .qg.json（%s）：%v", destName, err)
 		return ResumeMeta{}, false
 	}
 	var meta ResumeMeta
-	if json.Unmarshal(text, &meta) != nil || meta.Size != size || URLIdentity(meta.URL) != URLIdentity(url) {
+	if err := json.Unmarshal(text, &meta); err != nil {
+		logf("HTTP 续传未启用：.qg.json 解析失败（%s）：%v", destName, err)
+		return ResumeMeta{}, false
+	}
+	if meta.Size != size {
+		logf("HTTP 续传拒收：大小不一致（%s）：元数据 %d，新探测 %d", destName, meta.Size, size)
+		return ResumeMeta{}, false
+	}
+	if !sameResumeURL(meta.URL, url) {
+		oldKey, newKey := baiduResumeFileKey(meta.URL), baiduResumeFileKey(url)
+		logf("HTTP 续传拒收：URL 身份不一致（%s）：旧 %s，新 %s，fid匹配=%v（旧fid=%s 新fid=%s）",
+			destName, SafeURL(meta.URL), SafeURL(url), oldKey != "" && oldKey == newKey, shortHash(oldKey), shortHash(newKey))
 		return ResumeMeta{}, false
 	}
 	if etag != "" && meta.ETag != "" && etag != meta.ETag {
-		return ResumeMeta{}, false
+		// 转存链路每次换链都是新副本，不同 CDN 节点的 ETag 也可能不同；内容键已对齐时
+		// 只记录不拒收，否则暂停/恢复会整段重下。内容键缺失时仍按原规则拒收。
+		oldKey, newKey := baiduResumeFileKey(meta.URL), baiduResumeFileKey(url)
+		if strings.HasPrefix(oldKey, "path:") && oldKey == newKey {
+			logf("HTTP 续传：ETag 不一致但内容键匹配，按同一文件续传（%s）：旧etag=%s 新etag=%s",
+				destName, shortHash(meta.ETag), shortHash(etag))
+		} else {
+			logf("HTTP 续传拒收：ETag 不一致（%s）：旧etag=%s 新etag=%s", destName, shortHash(meta.ETag), shortHash(etag))
+			return ResumeMeta{}, false
+		}
 	}
 	expectZip := filenameLooksZip(destName)
+	var done uint64
 	for i := range meta.Parts {
 		p := &meta.Parts[i]
 		p.Done = trustedDone(partPath, p.Start, p.Done, expectZip && p.Start == 0)
+		done += p.Done
 	}
+	logf("HTTP 续传启用：%s，已验证 %.1f MiB / %.1f MiB（%d 个分片）",
+		destName, float64(done)/(1<<20), float64(size)/(1<<20), len(meta.Parts))
 	return meta, true
 }
 

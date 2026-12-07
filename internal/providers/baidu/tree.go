@@ -280,7 +280,7 @@ func isBaiduShareAccessError(err error) bool {
 // refreshBaiduShareAccess 在复用 BDCLND 后仍无法访问分享时，用提取码重新换取 randsk。
 func (s baiduSession) refreshBaiduShareAccess(ctx context.Context, req core.NetdiskRequest, listSurl, pwd, bdstoken, logid string, sess *baiduState) (string, error) {
 	vcode, vcodeStr := baiduVerifyAnswers(req)
-	randsk, verifyErrno := s.verifySharePwd(listSurl, pwd, bdstoken, logid, req.ShareURL, sess.Cookies, vcode, vcodeStr)
+	randsk, verifyErrno := s.verifySharePwdPreferred(ctx, listSurl, pwd, bdstoken, logid, req.ShareURL, sess.Cookies, vcode, vcodeStr)
 	if verifyErrno == baiduErrnoNeedVerify {
 		return "", s.captchaChallenge(ctx, req.ShareURL, sess.Cookies, errors.New("提取码验证需要输入图形验证码"))
 	}
@@ -353,11 +353,11 @@ func BaiduPrepareSession(ctx context.Context, req core.NetdiskRequest, rawCookie
 		// 先不带 vcode 验证：验证码答案是一次性的，verify 会把它消耗掉，
 		// 导致后面 sharedownload 拿到已作废的 vcode_str 永远 -20。
 		// 仅当 verify 自己回 -62（验证端也在挑战）时才用答案重试。
-		randsk, verifyErrno := s.verifySharePwd(listSurl, pwd, bdstoken, logid, req.ShareURL, cookies, "", "")
+		randsk, verifyErrno := s.verifySharePwdPreferred(ctx, listSurl, pwd, bdstoken, logid, req.ShareURL, cookies, "", "")
 		if verifyErrno == baiduErrnoNeedVerify {
 			vcode, vcodeStr := baiduVerifyAnswers(req)
 			if vcode != "" {
-				randsk, verifyErrno = s.verifySharePwd(listSurl, pwd, bdstoken, logid, req.ShareURL, cookies, vcode, vcodeStr)
+				randsk, verifyErrno = s.verifySharePwdPreferred(ctx, listSurl, pwd, bdstoken, logid, req.ShareURL, cookies, vcode, vcodeStr)
 			}
 		}
 		if verifyErrno == baiduErrnoNeedVerify {
@@ -480,7 +480,7 @@ func (s baiduSession) probeShareRoot(ctx context.Context, req core.NetdiskReques
 	// Cookie 里的 BDCLND 就是现成的 randsk：跳过 verify 绕开风控期的 -62 挑战。
 	if pwd != "" && !sekeyFromBDCLND {
 		vcode, vcodeStr := baiduVerifyAnswers(req)
-		randsk, verifyErrno := s.verifySharePwd(listSurl, pwd, bdstoken, logid, req.ShareURL, cookies, vcode, vcodeStr)
+		randsk, verifyErrno := s.verifySharePwdPreferred(ctx, listSurl, pwd, bdstoken, logid, req.ShareURL, cookies, vcode, vcodeStr)
 		if verifyErrno == baiduErrnoNeedVerify {
 			// 提取码验证被风控要求图形验证码：取码并把挑战抛给上层收集答案。
 			return nil, s.captchaChallenge(ctx, req.ShareURL, cookies, errors.New("提取码验证需要输入图形验证码"))
@@ -1502,13 +1502,18 @@ func (s baiduSession) resolveBatch(ctx context.Context, res *core.ShareEnumResul
 	// 目录整树换链：needResolve 按顶层目录归组，一次 sharedownload 调用携带全部
 	// 目录（fid_list/path_list 本就是数组，与官方网页多选下载同形态）拿回所有子树
 	// 直链。巨型文件夹从数百次调用降到一次，风控期验证码最多一次；剩余未覆盖项走
-	// 叶子批通道。
-	if err := s.ensureFreshSign(ctx, sess); err != nil {
-		return nil, err
-	}
-	needResolve, err = s.resolveViaTopDirs(ctx, sess, needResolve, itemByFsID, &out)
-	if err != nil {
-		return nil, err
+	// 叶子批通道。已有 BDUSS 时先不请求 tplconfig：tplconfig/sharedownload 是网页
+	// 风控链路，而 transfer+locatedownload 不需要这份签名。
+	bduss, hasBDUSS := cookieNamed(sess.Cookies, "BDUSS")
+	useTransferLocate := hasBDUSS && len(bduss) > 32
+	if !useTransferLocate {
+		if err := s.ensureFreshSign(ctx, sess); err != nil {
+			return nil, err
+		}
+		needResolve, err = s.resolveViaTopDirs(ctx, sess, needResolve, itemByFsID, &out)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	for start := 0; start < len(needResolve); start += baiduResolveBatchSize {
@@ -1522,7 +1527,27 @@ func (s baiduSession) resolveBatch(ctx context.Context, res *core.ShareEnumResul
 			fids = append(fids, it.FsID)
 		}
 
-		resolved, err := s.resolveChunkViaShareDownload(ctx, sess, fids, nil)
+		var resolved []core.ResolvedFile
+		var err error
+		if useTransferLocate {
+			resolved, err = s.resolveChunkViaTransferLocate(ctx, sess, chunk)
+			if err != nil {
+				if isBaiduTransientNetworkErr(err) {
+					// d.pcs / share/transfer 的瞬时超时不应降级的关键原因是：
+					// sharedownload 是网页风控链路，一旦降级就会把用户拖进图形验证码。
+					// 把错误交回上层做任务级退避，下一轮仍走免验证码的转存换链。
+					logf("百度 transfer+locatedownload 瞬时失败，等待上层退避重试：%v", err)
+					return nil, fmt.Errorf("transfer+locatedownload 瞬时失败：%w", err)
+				}
+				logf("百度 transfer+locatedownload 换链失败，回退 sharedownload：%v", err)
+			}
+		}
+		if err != nil || len(resolved) == 0 {
+			if signErr := s.ensureFreshSign(ctx, sess); signErr != nil {
+				return nil, signErr
+			}
+			resolved, err = s.resolveChunkViaShareDownload(ctx, sess, fids, nil)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -264,6 +264,31 @@ func TestBaiduShareAccessErrorOnlyMatchesCredentialFailures(t *testing.T) {
 	}
 }
 
+func TestDedupeBaiduCookiesKeepsLastValue(t *testing.T) {
+	got := dedupeBaiduCookies("BAIDUID=a; STOKEN=old; BDUSS=b; STOKEN=new")
+	if strings.Contains(got, "STOKEN=old") || !strings.Contains(got, "STOKEN=new") || strings.Count(got, "STOKEN=") != 1 {
+		t.Fatalf("duplicate STOKEN should collapse to the latter value: %q", got)
+	}
+	selected := SelectBaiduCookies("BAIDUID=a; STOKEN=old; BDUSS=b; STOKEN=new")
+	if strings.Count(selected, "STOKEN=") != 1 || !strings.Contains(selected, "STOKEN=new") {
+		t.Fatalf("SelectBaiduCookies should not emit duplicate STOKEN: %q", selected)
+	}
+}
+
+func TestNormalizeBaiduBFESSCookiesKeepsPairOrDropsSingleton(t *testing.T) {
+	if got := normalizeBaiduBFESSCookies("BAIDUID=a; BDUSS=b; BDUSS_BFESS=bb"); strings.Contains(got, "BFESS") {
+		t.Fatalf("singleton BDUSS_BFESS should be dropped: %q", got)
+	}
+	pair := "BAIDUID=a; BAIDUID_BFESS=aa; BDUSS=b; BDUSS_BFESS=bb"
+	if got := normalizeBaiduBFESSCookies(pair); got != pair {
+		t.Fatalf("complete BFESS pair should be kept: %q", got)
+	}
+	merged := mergeBaiduJarCookies("BAIDUID=a; BDUSS=b", []*http.Cookie{{Name: "BDUSS_BFESS", Value: "bb"}})
+	if strings.Contains(merged, "BFESS") {
+		t.Fatalf("jar-created singleton should be normalized away: %q", merged)
+	}
+}
+
 func TestMergeBaiduJarCookiesRefreshesSessionCookies(t *testing.T) {
 	got := mergeBaiduJarCookies("BDUSS=old; STOKEN=stale", []*http.Cookie{
 		{Name: "STOKEN", Value: "fresh"},
@@ -323,5 +348,36 @@ func TestResolveViaTopDirsRemembersFailedDirsAndFallsBack(t *testing.T) {
 	})
 	if err != nil || len(files2) != 1 || topDirCalls != 1 || leafCalls != 2 {
 		t.Fatalf("batch2: files=%+v err=%v topDirCalls=%d leafCalls=%d", files2, err, topDirCalls, leafCalls)
+	}
+}
+
+func TestTransferShareFilesBatchMapsResponses(t *testing.T) {
+	var gotBody string
+	transport := baiduRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/share/transfer" {
+			t.Fatalf("unexpected request path %q", req.URL.Path)
+		}
+		b, _ := io.ReadAll(req.Body)
+		gotBody = string(b)
+		body := `{"errno":0,"extra":{"list":[
+			{"from_fs_id":"11","to":"/QuickGet/tmp/x/a.bin"},
+			{"from_fs_id":"22","to":"/QuickGet/tmp/x/b.bin"}
+		]}}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+	s := baiduSession{&core.HTTPClient{Client: &http.Client{Transport: transport}}}
+	sess := &baiduState{
+		ShareURL: "https://pan.baidu.com/s/1fixture", ShareID: "1", UK: "2",
+		Cookies: "BDUSS=sample", Bdstoken: "token",
+	}
+	got, err := s.transferShareFiles(context.Background(), sess, []string{"11", "22"}, "/QuickGet/tmp/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["11"] != "/QuickGet/tmp/x/a.bin" || got["22"] != "/QuickGet/tmp/x/b.bin" {
+		t.Fatalf("unexpected transfer map: %+v", got)
+	}
+	if !strings.Contains(gotBody, "fsidlist=%5B%2211%22%2C%2222%22%5D") {
+		t.Fatalf("fsidlist was not batched: %s", gotBody)
 	}
 }

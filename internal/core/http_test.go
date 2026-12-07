@@ -163,6 +163,26 @@ func TestLoadResumeZerosOutHoles(t *testing.T) {
 	}
 }
 
+func TestLoadResumeAcceptsSameBaiduFIDAcrossCDNHosts(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "a.zip")
+	data := make([]byte, 200)
+	data[100] = 7
+	os.WriteFile(dest+".part", data, 0o644)
+	oldURL := "https://bjdd-ct11.baidupcs.com/file/aaa?fid=123&vuk=456&sign=old"
+	meta := ResumeMeta{URL: oldURL, Size: 200, Parts: []PartMeta{{0, 99, 0}, {100, 199, 100}}}
+	b, _ := json.Marshal(meta)
+	os.WriteFile(dest+".qg.json", b, 0o644)
+	newURL := "https://sh02ct.baidupcs.com/file/bbb?fid=123&vuk=456&sign=new"
+	if _, ok := loadResume(dest+".qg.json", dest+".part", newURL, 200, "", "a.zip"); !ok {
+		t.Fatal("same baidu fid across CDN hosts should resume")
+	}
+	differentFID := "https://sh02ct.baidupcs.com/file/bbb?fid=999&vuk=456&sign=new"
+	if _, ok := loadResume(dest+".qg.json", dest+".part", differentFID, 200, "", "a.zip"); ok {
+		t.Fatal("different baidu fid must not resume")
+	}
+}
+
 func TestThrottledResumeSaveDoesNotBuildMetadata(t *testing.T) {
 	w := &resumeWriter{path: filepath.Join(t.TempDir(), "resume.json")}
 	builds := 0
@@ -522,5 +542,59 @@ func TestMultiRangeReusesFinalURLWithoutLeakingCookiesAndSkipsFinalMetaSave(t *t
 	}
 	if exists(dest+".part") || exists(dest+".qg.json") {
 		t.Fatal("sidecars left behind")
+	}
+}
+
+// 转存链路每次换链都会生成新的转存副本（fs_id 变 → fid 变），但 /file/<content-key>
+// 不变；续传身份必须以内容键为主，否则暂停/恢复会从 0 重下。
+func TestBaiduResumeFileKeyPrefersContentKey(t *testing.T) {
+	old := "https://bd-ct23.baidupcs.com/file/f861c6687ub13aec02b74700191a711f?fid=3996502875-250528-111110&vuk=9"
+	newer := "https://bdd0.baidupcs.com/file/f861c6687ub13aec02b74700191a711f?fid=3996502875-250528-222220&vuk=9"
+	if !sameResumeURL(old, newer) {
+		t.Fatal("同一内容键（不同 CDN host、不同转存副本 fid）必须视为同一文件")
+	}
+	if key := baiduResumeFileKey(old); !strings.HasPrefix(key, "path:") {
+		t.Fatalf("应优先用内容键，实际 %q", key)
+	}
+	// 内容键不同且 fid 也不同（不同文件）才不匹配；同 fid 不同 path 是同一文件的 CDN 变体。
+	if sameResumeURL(old, "https://bd-ct23.baidupcs.com/file/OTHERKEY?fid=3996502875-250528-999990&vuk=9") {
+		t.Fatal("不同内容键且不同 fid 不能匹配")
+	}
+	if sameResumeURL(old, "https://bdd0.baidupcs.com/file/f861c6687ub13aec02b74700191a711f?fid=3996502875-250528-222220&vuk=8") {
+		t.Fatal("跨账号（vuk 不同）不能匹配")
+	}
+	// 没有 /file/ 段时退回 fid；host 不同才会走到 key 比较。
+	a := "https://c.pcs.baidu.com/rest/2.0/pcs/file?fid=1-250528-9&vuk=9"
+	b := "https://d.pcs.baidu.com/rest/2.0/pcs/file?fid=1-250528-9&vuk=9"
+	if !sameResumeURL(a, b) {
+		t.Fatal("无内容键时应按 fid 兜底匹配")
+	}
+	if key := baiduResumeFileKey(a); !strings.HasPrefix(key, "fid:") {
+		t.Fatalf("无内容键时应退回 fid，实际 %q", key)
+	}
+}
+
+// 恢复时要把 .part 里已验证的字节作为初始进度上报，否则界面会闪回 0%。
+func TestResumeBaselineReportsVerifiedBytes(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "a.zip")
+	part, metaPath := dest+".part", dest+".qg.json"
+	data := make([]byte, 200)
+	data[0], data[1], data[2], data[3] = 'P', 'K', 3, 4 // zip 头，避免 trustedDone 误判空洞
+	data[100], data[125], data[150] = 1, 1, 7
+	os.WriteFile(part, data, 0o644)
+	oldURL := "https://bd-ct23.baidupcs.com/file/key1?fid=1-250528-1&vuk=9"
+	b, _ := json.Marshal(ResumeMeta{URL: oldURL, Size: 200, Parts: []PartMeta{{0, 99, 100}, {100, 199, 50}}})
+	os.WriteFile(metaPath, b, 0o644)
+	newURL := "https://bdd0.baidupcs.com/file/key1?fid=1-250528-2&vuk=9" // 换链：同内容键、不同 fid
+
+	if got := ResumeBaseline(part, metaPath, newURL, 200, "a.zip"); got != 150 {
+		t.Fatalf("baseline = %d, want 150", got)
+	}
+	if got := ResumeBaseline(part, metaPath, newURL, 999, "a.zip"); got != 0 {
+		t.Fatalf("size mismatch baseline = %d, want 0", got)
+	}
+	if got := ResumeBaseline(part, metaPath, "https://bdd0.baidupcs.com/file/key2?fid=1-250528-2&vuk=9", 200, "a.zip"); got != 0 {
+		t.Fatalf("different content key baseline = %d, want 0", got)
 	}
 }
